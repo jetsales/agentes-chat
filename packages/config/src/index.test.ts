@@ -42,6 +42,29 @@ describe("loadConfig", () => {
     expect(config.EMAIL_FROM).toBeUndefined();
   });
 
+  test("OUTBOUND_ALLOW_HOSTS and OUTBOUND_ALLOW_CIDRS are lists of names and ranges", () => {
+    const unset = loadConfig(valid);
+    expect(unset.OUTBOUND_ALLOW_HOSTS).toEqual([]);
+    expect(unset.OUTBOUND_ALLOW_CIDRS).toEqual([]);
+    const set = loadConfig({
+      ...valid,
+      OUTBOUND_ALLOW_HOSTS: " *.Tail1234.ts.net , nas.example.com,LocalHost",
+      OUTBOUND_ALLOW_CIDRS: "100.64.0.0/10, fd7a:115c:a1e0::/48,192.168.1.20,127.0.0.1,::1",
+    });
+    expect(set.OUTBOUND_ALLOW_HOSTS).toEqual(["*.tail1234.ts.net", "nas.example.com", "localhost"]);
+    expect(set.OUTBOUND_ALLOW_CIDRS).toEqual([
+      "100.64.0.0/10",
+      "fd7a:115c:a1e0::/48",
+      "192.168.1.20",
+      "127.0.0.1",
+      "::1",
+    ]);
+    for (const hosts of ["*", "*.net*", "10.0.0.5", "https://nas.example.com", "*.com", "intranet", "*.localhost"])
+      expect(() => loadConfig({ ...valid, OUTBOUND_ALLOW_HOSTS: hosts })).toThrow(/OUTBOUND_ALLOW_HOSTS/);
+    for (const cidrs of ["100.64.0.0/33", "fd7a::/129", "tailnet", "100.64.0.0/", "10.0.0.0/8x"])
+      expect(() => loadConfig({ ...valid, OUTBOUND_ALLOW_CIDRS: cidrs })).toThrow(/OUTBOUND_ALLOW_CIDRS/);
+  });
+
   test("FILES_DIR must be absolute; SMTP_URL must be smtp:// or smtps://", () => {
     expect(loadConfig({ ...valid, FILES_DIR: "/data/files" }).FILES_DIR).toBe("/data/files");
     expect(() => loadConfig({ ...valid, FILES_DIR: "data/files" })).toThrow(/FILES_DIR/);
@@ -159,6 +182,50 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...valid, OPERATOR_API_TOKEN: full, OPERATOR_API_READ_TOKEN: "short" })).toThrow(
       /OPERATOR_API_READ_TOKEN: must be at least 32 characters/,
     );
+  });
+
+  test("the chat surface bridge: its token needs a name and an address, the rest need the token, never an operator token", () => {
+    const token = "b".repeat(32);
+    const surface = {
+      SURFACE_BRIDGE_TOKEN: token,
+      SURFACE_NAME: "Example Chat",
+      SURFACE_OPEN_URL: "https://chat.example.com/open?text={text}",
+    };
+    const on = loadConfig({ ...valid, ...surface, SURFACE_ONLY: " A@Example.com, b@example.com ," });
+    expect(on.SURFACE_ONLY).toEqual(["a@example.com", "b@example.com"]);
+    expect(redactConfig(on).SURFACE_BRIDGE_TOKEN).toBe("********");
+    expect(loadConfig(valid).SURFACE_BRIDGE_TOKEN).toBeUndefined();
+    expect(() => loadConfig({ ...valid, SURFACE_BRIDGE_TOKEN: token })).toThrow(
+      /SURFACE_BRIDGE_TOKEN needs SURFACE_NAME and SURFACE_OPEN_URL/,
+    );
+    expect(() => loadConfig({ ...valid, ...surface, SURFACE_NAME: "" })).toThrow(/needs SURFACE_NAME/);
+    for (const alone of [
+      { SURFACE_NAME: "Example Chat" },
+      { SURFACE_OPEN_URL: surface.SURFACE_OPEN_URL },
+      { SURFACE_ONLY: "a@example.com" },
+    ]) {
+      expect(() => loadConfig({ ...valid, ...alone })).toThrow(/need SURFACE_BRIDGE_TOKEN/);
+    }
+    expect(() => loadConfig({ ...valid, ...surface, OPERATOR_API_TOKEN: token })).toThrow(
+      /SURFACE_BRIDGE_TOKEN must differ/,
+    );
+    expect(() =>
+      loadConfig({ ...valid, ...surface, OPERATOR_API_TOKEN: "o".repeat(32), OPERATOR_API_READ_TOKEN: token }),
+    ).toThrow(/SURFACE_BRIDGE_TOKEN must differ/);
+    expect(() =>
+      loadConfig({ ...valid, ...surface, OPERATOR_API_TOKEN: "o".repeat(32), OPERATOR_API_REVEAL_TOKEN: token }),
+    ).toThrow(/SURFACE_BRIDGE_TOKEN must differ from OPERATOR_API_REVEAL_TOKEN/);
+    for (const url of [
+      "https://chat.example.com/open",
+      "https://chat.example.com/{text}?text={text}",
+      "http://chat.example.com/open?text={text}",
+    ]) {
+      expect(() => loadConfig({ ...valid, ...surface, SURFACE_OPEN_URL: url })).toThrow(/SURFACE_OPEN_URL/);
+    }
+    expect(() => loadConfig({ ...valid, ...surface, SURFACE_BRIDGE_TOKEN: "short" })).toThrow(
+      /SURFACE_BRIDGE_TOKEN: must be at least 32 characters/,
+    );
+    expect(() => loadConfig({ ...valid, ...surface, SURFACE_ONLY: "not-an-email" })).toThrow(/SURFACE_ONLY/);
   });
 
   test("the operator API's reveal token: optional, long, secret, only with the full token and equal to neither of the others", () => {

@@ -1,55 +1,57 @@
-import { type Issue, type Message, useApi, useChannels, type WorkView } from "@agenteschat/client";
+import { type Channel, channelsQuery, type Issue, type Message, useApi, type WorkView } from "@agenteschat/client";
+import { managesAgent } from "@agenteschat/client/lib/audience";
 import { relativeTime } from "@agenteschat/client/lib/format";
-import { heldBack } from "@agenteschat/client/lib/issues";
+import { agentGrammar } from "@agenteschat/client/lib/grammar";
+import { handedFinished, heldBack } from "@agenteschat/client/lib/issues";
 import {
   blockedText,
   handedLine,
+  handedRows,
+  workIsOver,
   workLine,
   workPlanProgress,
   workWaitsOnPerson,
 } from "@agenteschat/client/lib/long-work";
 import { can } from "@agenteschat/client/lib/permissions";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocalSearchParams } from "expo-router";
-import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
+import type { TFunction } from "i18next";
+import { createContext, type ReactNode, useCallback, useContext, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Pressable, type StyleProp, StyleSheet, View, type ViewStyle } from "react-native";
+import { Alert, Pressable, type StyleProp, StyleSheet, View, type ViewStyle } from "react-native";
 import { useOrg } from "@/providers/org";
-import { Button, haptics, LineIcon, PixelOrbit, Text, useToast } from "@/ui";
+import { Button, haptics, Icon, IconButton, LineIcon, MESSAGE_CARD_X, PixelOrbit, Text, useToast } from "@/ui";
 import { router } from "@/ui/navigation";
-import { chatHref } from "../links/logic";
-import { useColors, useDirectory, useMeId, useOrgId } from "../shared/hooks";
+import { chatHref, consultationHref } from "../links/logic";
+import { AgentFace } from "../shared/Face";
+import { useColors, useNow, useOrgId } from "../shared/hooks";
+import { agentLook } from "../shared/logic";
+import { ownsIn } from "../shared/owner";
 import { tapHaptic, useSurface } from "../shared/parts";
-import { RowPartContext, useCardTop } from "./look";
+import { StatusBadge } from "../shared/StatusBadge";
+import { RowPartContext, useCardTop, useMessageCardFrame } from "./look";
+import { useRowDirectory, useRowMeId } from "./row-data";
 
 /** The conversation's list scrolls to one of its messages (false: it doesn't show it). */
 export const JumpToMessageContext = createContext<((messageId: string) => boolean) | null>(null);
 
-/** Redraws a live work's minutes every half minute. */
-function useNow(live: boolean) {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    if (!live) return;
-    const id = setInterval(() => setNow(new Date()), 30_000);
-    return () => clearInterval(id);
-  }, [live]);
-  return now;
-}
+/** A live work's minutes move every half minute; a finished one's line barely needs the clock (`useNow`). */
+const LIVE_TICK_MS = 30_000;
+const STILL_TICK_MS = 3_600_000;
 
 /** The phone's long-work line (ADR 0121), as the web's WorkLine: how it stands, its last update and its actions. */
 function useLine(work: WorkView, inUpdatesThread = false) {
   const { t, i18n } = useTranslation();
   const orgId = useOrgId();
-  const meId = useMeId();
-  const dir = useDirectory();
-  const manage = can(useOrg().org, "manage_agents");
+  const meId = useRowMeId();
+  const dir = useRowDirectory();
   const api = useApi();
   const qc = useQueryClient();
   const toast = useToast();
   const live = work.status === "live" || work.status === "queued";
-  const now = useNow(live);
+  const now = new Date(useNow(live ? LIVE_TICK_MS : STILL_TICK_MS));
   const agent = dir.agentById.get(work.agentId);
-  // As `mayStopRun` decides (who asked, the agent's owner, an admin); the server has the last word, said in a toast.
+  // As `mayStopRun` decides (who asked, the agent's owner, who manages it); the server has the last word, in a toast.
   const stop = useMutation({
     mutationFn: (runId: string) => api.agents.cancelRun(orgId, runId),
     // A failure's toast, in the failure's tone (the ×), as every refusal in the app.
@@ -63,7 +65,8 @@ function useLine(work: WorkView, inUpdatesThread = false) {
     agentName: agent?.name ?? "",
     nameOf: (id: string) => dir.memberById.get(id)?.name ?? null,
     agentNameOf: (id: string) => dir.anyAgent(id)?.name,
-    canStop: manage || agent?.ownerUserId === meId || work.requestedByUserId === meId,
+    // Its owner, or one who holds the role that answers for it (ADR 0085, addendum of 2026-11-21).
+    canStop: managesAgent(agent) || ownsIn(dir.memberById, meId, agent) || work.requestedByUserId === meId,
     inUpdatesThread,
   };
   const view = workLine(t, work, context);
@@ -74,6 +77,14 @@ function useLine(work: WorkView, inUpdatesThread = false) {
 const threadHref = (work: WorkView) =>
   chatHref(work.channelId, work.threadId ?? work.anchorMessageId, work.question?.messageId);
 
+/** When the agent's own work says more ("Próximo update em ~5 min"), from its promised time; null when none. */
+function nextUpdate(t: TFunction, work: WorkView): string | null {
+  if (!work.nextUpdateAt) return null;
+  const left = Date.parse(work.nextUpdateAt) - Date.now();
+  const words = left > 60_000 ? t("work.line.next", { minutes: Math.round(left / 60_000) }) : t("work.line.nextSoon");
+  return words.charAt(0).toLocaleUpperCase() + words.slice(1);
+}
+
 /** At most this many actions under the line: one row at the default text size, never a ragged second one. */
 const MAX_ACTIONS = 3;
 
@@ -81,18 +92,22 @@ const MAX_ACTIONS = 3;
  * The work as a card that matches where it stands. In a message's body, the conversation's own card (as the tool
  * block's, the receipts' and the team checks': a hairline, radius 14, the cut corner) on the body's edges, off the part
  * above by the body's card gap (`useCardTop`). On a task's screen, the screen's card (radius 20 with the cut corner,
- * the raised surface and its lit top), as the work card over it; the screen places it. Either way its text, actions
- * and the plan under them (`below`) share one column: 14 + mark 16 + 10 = 40 from the card's left edge.
+ * the raised surface and its lit top), as the work card over it; the screen places it. Its text and the plan under it
+ * (`below`) share one column, 14 + mark 16 + 10 = 40 from the card's left edge; its actions are the card's foot in a
+ * message (equal buttons under a hairline) and words in that column on a task's screen.
  */
 function Line({
   work,
   onThread,
+  onSee,
   below,
   inUpdatesThread,
   handed: asHanded,
 }: {
   work: WorkView;
   onThread?: () => void;
+  /** "Ver" on a hand-off still out: the two agents' talk, as the working line's. */
+  onSee?: () => void;
   below?: ReactNode;
   inUpdatesThread?: boolean;
   /** Under the reply that handed it: "Handed to Atlas · working on it · step 3 of 5 · 2 min", Stop or the result. */
@@ -101,6 +116,9 @@ function Line({
   const c = useColors();
   const surface = useSurface();
   const cardTop = useCardTop();
+  const card = useMessageCardFrame();
+  const dir = useRowDirectory();
+  const agentColor = agentLook(dir.agentById.get(work.agentId)).color;
   const inBody = useContext(RowPartContext) !== null;
   const line = useLine(work, inUpdatesThread);
   const { stop, t } = line;
@@ -122,42 +140,43 @@ function Line({
     if (!jump?.(messageId)) router.push(chatHref(work.channelId, work.homeThreadId));
   };
   // Priority when more than MAX_ACTIONS apply: stopping, then the result, the task, the thread; shown in reading order.
-  const all: { key: string; rank: number; node: ReactNode }[] = [];
-  if (onThread && view.threadId)
-    all.push({ key: "thread", rank: 3, node: <Action key="thread" label={t("work.openThread")} onPress={onThread} /> });
+  const all: (WorkAction & { rank: number })[] = [];
+  if (onThread && view.threadId) all.push({ key: "thread", rank: 3, label: t("work.openThread"), onPress: onThread });
+  if (onSee) all.push({ key: "see", rank: 1, label: t("run.strip.see"), onPress: onSee });
   if (view.task) {
     const number = view.task.number;
-    all.push({
-      key: "task",
-      rank: 2,
-      node: <Action key="task" label={view.task.label} onPress={() => router.push(`/issues/${number}`)} />,
-    });
+    all.push({ key: "task", rank: 2, label: view.task.label, onPress: () => router.push(`/issues/${number}`) });
   }
-  if (view.result) {
+  // A failed hand-off's report gives way to its line (`handedReportsShown`): its Ver is the two agents' talk.
+  if (view.result && !(onSee && work.status === "failed")) {
     const messageId = view.result.messageId;
-    all.push({
-      key: "result",
-      rank: 1,
-      node: <Action key="result" label={view.result.label} onPress={() => seeResult(messageId)} />,
-    });
+    all.push({ key: "result", rank: 1, label: view.result.label, onPress: () => seeResult(messageId) });
   }
   if (view.stop) {
     const runId = view.stop.runId;
     all.push({
       key: "stop",
       rank: 0,
-      node: (
-        <Action
-          key="stop"
-          label={t("work.stop")}
-          danger
-          disabled={stop.isPending}
-          onPress={() => {
-            haptics.firm();
-            stop.mutate(runId);
-          }}
-        />
-      ),
+      label: t("work.stop"),
+      danger: true,
+      disabled: stop.isPending,
+      // Asked first, in the system's alert, as a task's stop: it ends work that can't be taken back.
+      onPress: () =>
+        Alert.alert(
+          t("mobile.taskManager.stopTitle", { title: work.title }),
+          t("mobile.taskManager.stopBody", agentGrammar(line.agentName)),
+          [
+            { text: t("common.cancel"), style: "cancel" },
+            {
+              text: t("taskManager.confirm.stop", { count: 1 }),
+              style: "destructive",
+              onPress: () => {
+                haptics.firm();
+                stop.mutate(runId);
+              },
+            },
+          ],
+        ),
     });
   }
   const kept = new Set(
@@ -166,84 +185,173 @@ function Line({
       .slice(0, MAX_ACTIONS)
       .map((a) => a.key),
   );
-  const actions = all.filter((a) => kept.has(a.key)).map((a) => a.node);
-  return (
-    <View
-      style={[
-        styles.line,
-        inBody ? [styles.inBody, { backgroundColor: c.raised, borderColor: c.line2 }] : surface,
-        cardTop,
-      ]}
-      accessibilityRole="summary"
-    >
-      {/* On the first line's reading middle. */}
-      <View style={styles.mark}>
-        {view.tone === "working" ? (
-          <LineIcon variant="small" size={12} mark>
-            <PixelOrbit color="sky" size={12} />
-          </LineIcon>
-        ) : (
-          <LineIcon variant="small" name={mark.icon} size={12} color={mark.color} />
-        )}
-      </View>
-      <View style={styles.body}>
-        <Text variant="small" tone="ink2">
-          {h ? (
-            <>
-              <Trans i18nKey="work.handed.lead" values={{ name: line.agentName }} components={[<Text key="face" />]} />
-              {" · "}
-              <Text
-                variant="small"
-                style={[styles.bold, { color: h.tone === "working" ? c.agent : h.tone === "waiting" ? c.warn : c.ink }]}
-              >
-                {h.state}
-              </Text>
-              {h.facts.map((fact) => ` · ${fact}`).join("")}
-            </>
-          ) : (
-            view.text
-          )}
+  const actions = all.filter((a) => kept.has(a.key));
+  // The state's words, the handed work's or the work's own, at the given size.
+  const said = (variant: "small" | "caption") =>
+    h ? (
+      <>
+        <Trans i18nKey="work.handed.lead" values={{ name: line.agentName }} components={[<Text key="face" />]} />
+        {" · "}
+        <Text
+          variant={variant}
+          style={[styles.bold, { color: h.tone === "working" ? c.agent : h.tone === "waiting" ? c.warn : c.ink }]}
+        >
+          {h.state}
         </Text>
-        {view.question ? (
-          <Text variant="small" tone="ink" numberOfLines={2}>
-            {view.question.text}
+        {h.facts.map((fact) => ` · ${fact}`).join("")}
+      </>
+    ) : (
+      view.text
+    );
+  const markOf = (variant: "small" | "footnote" | "caption", size: number) =>
+    view.tone === "working" ? (
+      <LineIcon variant={variant} size={size} mark>
+        <PixelOrbit color="sky" size={size - 2} />
+      </LineIcon>
+    ) : (
+      <LineIcon variant={variant} name={mark.icon} size={size} color={mark.color} />
+    );
+  if (inBody) {
+    // In a message, a second bubble of the turn (the message's fill, joined to it; the conversation's card in the other
+    // looks): the agent at work on its face, what the work is ("Passado para o Atlas", or the agent's own long work
+    // "Em segundo plano"), its state as a badge with its facts and the way to it ("Trabalhando · 5 min · Ver"); the
+    // agent's own work adds its last update (or the question it waits on) and when the next one comes. Loose words
+    // under the bubble read as small print; the bubble says it is part of what the agent said. Stop is the kit's round
+    // button with the stop square, asked first; a tap on the card opens the work.
+    const state = h ?? line.handed();
+    const go = actions.filter((a) => !a.danger).sort((a, b) => a.rank - b.rank)[0];
+    const halt = actions.find((a) => a.danger);
+    const g = agentGrammar(line.agentName);
+    const working = state.tone === "working";
+    // Its state as a badge, as the web's line draws it; its facts and the way to it after it.
+    const badgeTone =
+      view.tone === "done" ? "done" : working ? "working" : state.tone === "waiting" ? "you" : "neutral";
+    // A hand-off: after its badge, why it failed or its time alone, never a chain of dots (the chevron says Ver).
+    const after = h ? (h.why ?? h.facts.at(-1) ?? "") : [...state.facts, go?.label].filter(Boolean).join(" · ");
+    const title = h ? t("mobile.chat.handedTo", { name: g.name, context: g.context }) : t("mobile.chat.inBackground");
+    // The agent's own work: what it last said (or asks), and when it says more.
+    const detail = h ? null : (view.question?.text ?? view.update);
+    const next = h || !working ? null : nextUpdate(t, work);
+    const frame = [styles.handed, card.style];
+    return (
+      <View style={cardTop}>
+        <Pressable
+          onPress={go?.onPress}
+          disabled={!go}
+          accessibilityRole={go ? "button" : "summary"}
+          {...(go ? { accessibilityHint: go.label } : {})}
+          style={({ pressed }) => [frame, pressed && go && styles.pressed]}
+        >
+          <View style={styles.handedRow}>
+            <AgentFace
+              agentId={work.agentId}
+              size={HANDED_FACE}
+              live={false}
+              mode={working ? "run" : "idle"}
+              orbit={working}
+            />
+            <View style={styles.handedWords}>
+              <Text variant="cardTitle" numberOfLines={1}>
+                {title}
+              </Text>
+              <View style={styles.handedState}>
+                <StatusBadge text={state.state} tone={badgeTone} color={agentColor} />
+                {after ? (
+                  <Text variant="footnote" numberOfLines={1} style={[styles.shrink, { color: c.muted }]}>
+                    {after}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+            {halt ? (
+              // Stop as the kit's round button with the stop square, centred on the bubble's row: a word there took the
+              // room the state's words needed and sat off their middle.
+              <IconButton icon="stop" small label={halt.label} disabled={halt.disabled} onPress={halt.onPress} />
+            ) : go ? (
+              <Icon name="right" size={16} color={c.faint} />
+            ) : null}
+          </View>
+          {detail || next ? (
+            <View style={[styles.handedDetail, { borderTopColor: c.line }]}>
+              {detail ? (
+                <Text variant="small" tone={view.question ? "ink" : "ink2"} numberOfLines={3}>
+                  {detail}
+                </Text>
+              ) : null}
+              {next ? (
+                <Text variant="footnote" tone="faint">
+                  {next}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </Pressable>
+      </View>
+    );
+  }
+  return (
+    <View style={[styles.card, surface]} accessibilityRole="summary">
+      <View style={styles.line}>
+        {/* On the first line's reading middle. */}
+        <View style={styles.mark}>{markOf("small", MARK)}</View>
+        <View style={styles.body}>
+          <Text variant="small" tone="ink2">
+            {said("small")}
           </Text>
-        ) : null}
-        {view.update ? (
-          <Text variant="small" tone="muted">
-            {view.update}
-          </Text>
-        ) : null}
-        {actions.length > 0 ? <View style={styles.actions}>{actions}</View> : null}
-        {below}
+          {view.question ? (
+            <Text variant="small" tone="ink" numberOfLines={2}>
+              {view.question.text}
+            </Text>
+          ) : null}
+          {view.update ? (
+            <Text variant="small" tone="muted">
+              {view.update}
+            </Text>
+          ) : null}
+          {actions.length > 0 ? (
+            <View style={styles.actions}>
+              {actions.map((a) => (
+                <Action key={a.key} action={a} />
+              ))}
+            </View>
+          ) : null}
+          {below}
+        </View>
       </View>
     </View>
   );
 }
 
-function Action({
-  label,
-  onPress,
-  danger,
-  disabled,
-}: {
+/** One of the work's actions: what it says, what it does, and whether it stops the work (`danger`). */
+interface WorkAction {
+  key: string;
   label: string;
   onPress: () => void;
   danger?: boolean;
   disabled?: boolean;
-}) {
+}
+
+/** The status mark beside the line, on its first line's middle (the work's card on a task's screen). */
+const MARK = 16;
+/** A work's bubble in a message: the agent's face, as large as the faces of the conversation's other cards. */
+const HANDED_FACE = 40;
+
+/** A state's words opening a line ("pronto em 1 min" → "Pronto em 1 min"). */
+
+/** One action in words, on a task's screen: neutral, the stop in the danger color. */
+function Action({ action: a }: { action: WorkAction }) {
   const c = useColors();
   return (
     // 44 tall to the finger; across, no more than the gap to the next action.
     <Pressable
-      onPress={onPress}
-      disabled={disabled}
+      onPress={a.onPress}
+      disabled={a.disabled}
       accessibilityRole="button"
       hitSlop={{ top: 12, bottom: 12, left: 6, right: 6 }}
       style={({ pressed }) => pressed && styles.pressed}
     >
-      <Text variant="small" style={[styles.action, { color: disabled ? c.faint : danger ? c.danger : c.agent }]}>
-        {label}
+      <Text variant="small" style={[styles.action, { color: a.disabled ? c.faint : a.danger ? c.danger : c.ink }]}>
+        {a.label}
       </Text>
     </Pressable>
   );
@@ -265,15 +373,75 @@ export function MessageWorkLine({ message, threaded }: { message: Message; threa
   );
 }
 
-/** Under the reply of the agent that handed work over: one line per handed work. */
+/**
+ * Under the reply of the agent that handed work over: one card per handed work, and two or more that failed for one
+ * reason as one card ("5 agentes não terminaram: sem IA disponível") whose tap lists them. Their end is said here
+ * alone: the helper's report and the answer's notice give way to it (`handedReportsShown`, `consultNoticeFolds`).
+ */
 export function HandedWorkLines({ message }: { message: Message }) {
+  const { t } = useTranslation();
   const works = message.handedWorks ?? [];
   if (works.length === 0) return null;
+  const one = (w: WorkView) => {
+    const talk = w.handedBy?.consultationId;
+    const out = !workIsOver(w) || w.status === "failed";
+    const onSee = talk && out ? () => router.push(consultationHref(talk, message.channelId)) : undefined;
+    return <Line key={w.id} work={w} handed onSee={onSee} />;
+  };
   return (
     <>
-      {works.map((w) => (
-        <Line key={w.id} work={w} handed />
-      ))}
+      {handedRows(t, works).map((row) =>
+        row.kind === "one" ? (
+          one(row.work)
+        ) : (
+          <HandedFailedGroup key={row.works[0]?.id} works={row.works} text={row.text}>
+            {row.works.map(one)}
+          </HandedFailedGroup>
+        ),
+      )}
+    </>
+  );
+}
+
+/** Hand-offs that failed for one reason, as one card: the count and why on one line, a tap lists each one's card. */
+function HandedFailedGroup({ works, text, children }: { works: WorkView[]; text: string; children: ReactNode }) {
+  const { t } = useTranslation();
+  const c = useColors();
+  const cardTop = useCardTop();
+  const card = useMessageCardFrame();
+  const dir = useRowDirectory();
+  const [open, setOpen] = useState(false);
+  const names = works.map((w) => dir.anyAgent(w.agentId)?.name ?? "").filter(Boolean);
+  return (
+    <>
+      <View style={cardTop}>
+        <Pressable
+          onPress={() => setOpen((o) => !o)}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: open }}
+          accessibilityLabel={text}
+          style={({ pressed }) => [styles.handed, card.style, pressed && styles.pressed]}
+        >
+          <View style={styles.handedRow}>
+            <AgentFace agentId={works[0]?.agentId ?? ""} size={HANDED_FACE} live={false} mode="idle" />
+            <View style={styles.handedWords}>
+              <Text variant="cardTitle" numberOfLines={1}>
+                {text}
+              </Text>
+              <View style={styles.handedState}>
+                <StatusBadge text={t("work.handed.failed")} tone="neutral" />
+                <Text variant="footnote" numberOfLines={1} style={[styles.shrink, { color: c.muted }]}>
+                  {names.join(", ")}
+                </Text>
+              </View>
+            </View>
+            <View style={open ? styles.flipped : undefined}>
+              <Icon name="chev" size={16} color={c.faint} />
+            </View>
+          </View>
+        </Pressable>
+      </View>
+      {open ? children : null}
     </>
   );
 }
@@ -284,7 +452,8 @@ export function IssueWorkLine({ issue, style }: { issue: Issue; style?: StylePro
   const c = useColors();
   const work = issue.backgroundWork;
   const blocked = blockedText(t, issue.blocked);
-  if (work?.how === "handed") return <HandedWork work={work} style={[styles.block, style]} />;
+  if (work?.how === "handed")
+    return <HandedWork work={work} finished={handedFinished(issue)} style={[styles.block, style]} />;
   if (!work && !blocked) return null;
   const progress = work ? workPlanProgress(work) : null;
   return (
@@ -302,7 +471,7 @@ export function IssueWorkLine({ issue, style }: { issue: Issue; style?: StylePro
           below={
             progress ? (
               <View style={styles.plan}>
-                <Text variant="caption" tone="faint" style={styles.bold}>
+                <Text variant="cardKind">
                   {t("work.plan")} · {t("work.planProgress", progress)}
                 </Text>
                 {work.plan.map((p) => (
@@ -329,23 +498,22 @@ export function IssueWorkLine({ issue, style }: { issue: Issue; style?: StylePro
 
 /**
  * A handed task's work on its screen, as the web's box: its line while it works; its question with Answer (full width)
- * when it waits on the reader, which opens the card where it was asked; once done, who finished it, when, who handed it
- * and the first line of what came of it.
+ * when it waits on the reader, which opens the card where it was asked; once done with every criterion met, who finished
+ * it, when, who handed it and the first line of what came of it.
  */
-function HandedWork({ work, style }: { work: WorkView; style?: StyleProp<ViewStyle> }) {
+function HandedWork({ work, finished, style }: { work: WorkView; finished: boolean; style?: StyleProp<ViewStyle> }) {
   const { t, i18n } = useTranslation();
-  const dir = useDirectory();
+  const dir = useRowDirectory();
   const surface = useSurface();
   if (work.status === "done") {
+    if (!finished) return null;
     const name = dir.anyAgent(work.agentId)?.name ?? t("channel.unknownAgent");
     const by = work.handedBy ? dir.anyAgent(work.handedBy.agentId)?.name : null;
     const when = relativeTime(t, i18n.language, work.finishedAt ?? work.startedAt);
     return (
       <View style={[style, styles.done, surface]}>
-        <Text variant="small" tone="ink" style={styles.bold}>
-          {t("issues.work.finishedTitle", { name })}
-        </Text>
-        <Text variant="caption" tone="muted">
+        <Text variant="cardTitle">{t("issues.work.finishedTitle", { name })}</Text>
+        <Text variant="footnote" tone="muted">
           {by ? t("issues.work.finishedMeta", { when, name: by }) : when}
         </Text>
         {work.result ? (
@@ -384,12 +552,15 @@ function HandedWork({ work, style }: { work: WorkView; style?: StyleProp<ViewSty
 export function useShareWork(issue: Issue): { share: () => void; pending: boolean } | null {
   const { t } = useTranslation();
   const orgId = useOrgId();
-  const meId = useMeId();
+  const meId = useRowMeId();
   const admin = can(useOrg().org, "manage_agents");
   const api = useApi();
   const qc = useQueryClient();
   const toast = useToast();
-  const channels = useChannels(orgId);
+  // Only whether its conversation holds it back, from the channel list: the list is read again for any message.
+  const channelId = issue.channelId;
+  const holds = useCallback((all: Channel[]) => heldBack({ channelId }, all), [channelId]);
+  const held = useQuery({ ...channelsQuery(api, orgId), select: holds }).data === true;
   const share = useMutation({
     mutationFn: () => api.issues.share(orgId, issue.id),
     onSuccess: () => {
@@ -404,7 +575,7 @@ export function useShareWork(issue: Issue): { share: () => void; pending: boolea
     work.requestedByUserId === meId ||
     (issue.createdBy.type === "person" && issue.createdBy.id === meId) ||
     admin;
-  if (!heldBack(issue, channels.data) || !mayShare) return null;
+  if (!held || !mayShare) return null;
   return {
     share: () => {
       tapHaptic();
@@ -415,28 +586,40 @@ export function useShareWork(issue: Issue): { share: () => void; pending: boolea
 }
 
 const styles = StyleSheet.create({
-  // The app's card: radius 20 with the cut corner; text at 14 + 16 + 10 = 40 from its left edge.
-  line: {
-    flexDirection: "row",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: 20,
-    borderBottomLeftRadius: 6,
-  },
-  // In a message's body: the conversation's card family (ToolCalls, Receipts, TeamChecks, ReachLines).
-  inBody: {
+  // The app's card: radius 20 with the cut corner.
+  card: { borderRadius: 20, borderTopLeftRadius: 6 },
+  // The mark and the words: text at 14 + 16 + 10 = 40 from the card's left edge.
+  line: { flexDirection: "row", gap: 10, paddingHorizontal: 14, paddingVertical: 12 },
+  // A work's bubble: the face, its two lines and the stop (or the chevron) on one row, as wide as the column allows;
+  // the agent's own work's last update under a hairline.
+  handed: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    minWidth: 240,
+    paddingVertical: 10,
+    paddingHorizontal: MESSAGE_CARD_X,
+    // Outside a bubble group, the cards' hairline (the frame takes it off in one).
     borderWidth: StyleSheet.hairlineWidth,
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
-    borderBottomRightRadius: 14,
-    borderBottomLeftRadius: 6,
   },
+  // As wide as its words (the bubble grows with them up to the column), shrinking only when the column runs out: with
+  // no width of its own (`flex: 1`) the bubble stayed at its least and cut the words that had room.
+  handedRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+  handedWords: { flexShrink: 1, flexGrow: 1, minWidth: 0, gap: 1 },
+  // The last update on the words' column's full width, under a hairline, as the card's second part.
+  handedDetail: {
+    gap: 4,
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  handedState: { flexDirection: "row", alignItems: "center", gap: 4 },
+  shrink: { flexShrink: 1 },
   mark: { width: 16, alignItems: "center" },
   body: { flex: 1, minWidth: 0, gap: 4 },
   actions: { flexDirection: "row", flexWrap: "wrap", columnGap: 16, rowGap: 4, marginTop: 4 },
   action: { fontWeight: "600" },
   pressed: { opacity: 0.6 },
+  flipped: { transform: [{ rotate: "180deg" }] },
   block: { gap: 12 },
   blocked: { fontWeight: "600" },
   // Under the actions, on the card's text column.

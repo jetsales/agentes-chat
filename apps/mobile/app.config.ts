@@ -1,4 +1,5 @@
 import type { ConfigContext, ExpoConfig } from "expo/config";
+import versions from "./versions.json";
 
 /**
  * The app's Expo config. Builds: the "Android build" and "iOS build" workflows on GitHub Actions, or EAS (see
@@ -12,11 +13,19 @@ import type { ConfigContext, ExpoConfig } from "expo/config";
  * - `APPLE_TEAM_ID`: the Apple team that signs the iOS app and its share extension (a build setting, never in the
  *   repo).
  * - `IOS_BUILD_NUMBER`: the build's number on iOS, set by the iOS workflow.
+ * - `APP_PLATFORM`: "ios" | "android", set by each build workflow (EAS says it in `EAS_BUILD_PLATFORM`): which of the
+ *   two versions in versions.json the build takes.
  *
  * The New Architecture is the only one since SDK 55, so there is no `newArchEnabled` flag any more
  * (the SDK 58 config type no longer has it). Edge-to-edge on Android is likewise always on.
  */
 const variant = process.env.APP_VARIANT ?? "production";
+/**
+ * The app's version in each store, raised on its own by that store's build workflow (ios.yml, android.yml: `release` =
+ * fix/feature/major, as the desktop app's), so a release of one never moves the other's.
+ */
+const platform = process.env.APP_PLATFORM ?? process.env.EAS_BUILD_PLATFORM;
+const version = platform === "android" ? versions.android : versions.ios;
 const suffix = variant === "production" ? "" : `.${variant}`;
 const apiUrl = process.env.EXPO_PUBLIC_API_URL ?? "https://app.agentes.chat";
 // Links to this host open the app (universal links / App Links); the server publishes the matching /.well-known
@@ -51,6 +60,7 @@ export const APP_LINK_PATTERNS = [
   "/org/*/routines",
   "/org/*/search",
   "/org/*/drive",
+  "/org/*/drive/*",
   "/org/*/wiki",
   "/org/*/wiki/*",
   "/org/*/members",
@@ -88,13 +98,15 @@ const projectId = process.env.EAS_PROJECT_ID ?? "8514d5b3-87e0-4980-89a0-4c692f6
 const CAMERA_USE = "To take pictures for your conversations and scan QR codes.";
 
 /**
- * Paths the app no longer has (the old Início and Conversas routes), sent to Conversas (`/`) so a stale link,
- * notification or restored URL never lands on "not found". expo-router applies these to deep links and to
- * in-app navigation alike. (`/search` is the search tab again.)
+ * Paths the app no longer has, sent where they live now so a stale link, notification or restored URL never lands on
+ * "not found": the old Início and Conversas routes to Conversas (`/`), the old Threads tab (`agenteschat://threads`)
+ * to its list, pushed over the tabs (the Drive took its tab: ADR 0035, addendum of 2026-11-29). expo-router applies
+ * these to deep links and to in-app navigation alike. (`/search` is the search tab again.)
  */
 export const LEGACY_REDIRECTS = [
   { source: "/chats", destination: "/" },
   { source: "/home", destination: "/" },
+  { source: "/threads", destination: "/conversations/threads" },
 ];
 
 export default ({ config }: ConfigContext): ExpoConfig => ({
@@ -102,7 +114,7 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   name: variant === "production" ? "agentes" : `agentes ${variant}`,
   slug: "agentes",
   scheme: "agenteschat",
-  version: "0.1.0",
+  version,
   // Upright everywhere (the plugin below); only the agent's screen, in control, lies down (`useSideways`).
   orientation: "default",
   // The icon the app ships with (ADR 0179): the agent leaning in, Espiando, on the night sky (packages/client's
@@ -120,7 +132,9 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       dark: `${ICONS}/peekNight/ios-dark.png`,
       tinted: `${ICONS}/peekNight/ios-tinted.png`,
     },
-    supportsTablet: false,
+    // On iPad too, as a tablet app: every orientation and Split View (no full-screen requirement), the large-screen
+    // layout of ADR 0212 (two panes from 600 points, `homeOrientation` free there); also what lets it resize on a Mac.
+    supportsTablet: true,
     usesAppleSignIn: true,
     associatedDomains: [`applinks:${linkHost}`],
     config: { usesNonExemptEncryption: false },
@@ -140,15 +154,15 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       backgroundColor: "#03101f",
     },
     predictiveBackGestureEnabled: false,
-    // Never read the phone's photos or play in the background: the image picker is Android's photo picker, Salvar em
-    // Fotos only adds (MediaStore needs no permission for it) and voice messages stop when the app leaves. Google
-    // Play asks a justification for the media reads and a video for a media-playback foreground service, so keep
-    // them out even if a library's manifest brings them.
+    // Never read the phone's photos: the image picker is Android's photo picker and Salvar em Fotos only adds
+    // (MediaStore needs no permission for it). Google Play asks a justification for the media reads, so keep them out
+    // even if a library's manifest brings them. Playing in the background is wanted (a voice message, an audio file or
+    // a video goes on with the app away, shown in the media notification): its media-playback foreground service
+    // (`expo-audio` and `expo-video` below) is declared in the Play Console's foreground service form, with a video.
     blockedPermissions: [
       "android.permission.READ_MEDIA_IMAGES",
       "android.permission.READ_MEDIA_VIDEO",
       "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
-      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
     ],
     intentFilters: [
       {
@@ -197,8 +211,8 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     [
       "expo-splash-screen",
       {
-        // The first frame of the animated splash (src/features/launch): same image, size and background as
-        // the app (white in light), so the hand-over doesn't show. Keep LOGO in launch/logic.ts in step.
+        // The first frame of the splash (src/features/launch): same image, size and background as the app (white in
+        // light), so the hand-over doesn't show. Keep LOGO in launch/logic.ts in step.
         image: "./assets/images/splash-icon.png",
         imageWidth: 120,
         resizeMode: "contain",
@@ -219,6 +233,21 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
     ],
     // Android release builds signed with the upload key from the environment (the Android build workflow).
     "./plugins/with-android-release-signing",
+    // Android speed, each plugin says why: a baseline profile compiled ahead of time (and installed outside Google
+    // Play), release builds without unused resources.
+    "./plugins/with-android-baseline-profile",
+    "./plugins/with-android-shrink-resources",
+    // What Android draws itself (a field's cursor and handles, a system dialog) in the app's ink, and no translucent
+    // strip over the tab bar with three-button navigation.
+    "./plugins/with-android-theme",
+    [
+      // The two brand fonts are part of the app (iOS's UIAppFonts, Android's assets/fonts), so the first screen draws
+      // with them without loading them first. Each system finds them by another name: iOS by the font's own
+      // PostScript name ("FunnelDisplay-Light", "DotoRounded-SemiBold"), Android by the file's name
+      // ("FunnelDisplay-Light", "Doto-Rond100-SemiBold").
+      "expo-font",
+      { fonts: ["./assets/fonts/FunnelDisplay-Light.ttf", "./assets/fonts/Doto-Rond100-SemiBold.ttf"] },
+    ],
     // The app icons a person may pick (ADR 0179): iOS's alternate icons and Android's launcher aliases.
     "./plugins/with-app-icons",
     [
@@ -234,22 +263,38 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       { cameraPermission: CAMERA_USE, microphonePermission: false, recordAudioAndroid: false },
     ],
     [
-      // Mensagens de voz (ADR 0100): the app records only while the person holds or locks the button.
+      // Mensagens de voz (ADR 0100): the app records only while the person holds or locks the button. What plays goes
+      // on in the background, as a messaging app's voice notes (iOS: the audio background mode; Android: the
+      // media-playback service behind the media notification), with the system's controls (`voice/playback.ts`).
       "expo-audio",
-      // No background playback (the plugin's default is on): it would add a media-playback foreground service.
       {
         microphonePermission: "To record voice messages in your conversations.",
         recordAudioAndroid: true,
-        enableBackgroundPlayback: false,
+        enableBackgroundPlayback: true,
       },
     ],
+    // A video in the viewer goes on with the app away, in the system's controls (Now Playing, the media notification);
+    // no picture in picture.
+    ["expo-video", { supportsBackgroundPlayback: true, supportsPictureInPicture: false }],
+    // The agents at work in the Dynamic Island and on the Lock Screen (ADR 0210): a widget extension
+    // (`<bundle id>.ExpoWidgetsTarget`, in the app group `group.<bundle id>`) for the Live Activity the server starts,
+    // updates and ends by push; `frequentUpdates` lets those pushes come as often as an agent moves on.
+    ["expo-widgets", { enablePushNotifications: true, frequentUpdates: true }],
+    // The share extension reads as the app in the share sheet. Before expo-share-intent, so it runs once the
+    // extension's files are written (a project's changes run from the last plugin to the first).
+    "./plugins/with-share-extension-name",
+    // The agents a person sends to, among the share sheet's suggestions (ADR 0213): the app declares the intent it
+    // donates, the extension the suggestions it takes and passes the one picked on to the app. Also before
+    // expo-share-intent, for the same reason.
+    "./plugins/with-share-suggestions",
     [
       // "Compartilhar com…": the app in the system's share sheet (an iOS share extension and Android's send intents),
       // for photos, videos, files, links and text; what arrives opens the agent picker (src/features/share). The
-      // extension takes the app's name and shares its URL scheme; it reaches phones only with a new native build.
+      // extension shares the app's URL scheme; it reaches phones only with a new native build. No
+      // `iosShareExtensionName`: it also names the extension's Xcode target, and the app's name there is the app's
+      // own target, so the extension was never made (plugins/with-share-extension-name.js gives it its name).
       "expo-share-intent",
       {
-        iosShareExtensionName: variant === "production" ? "agentes" : `agentes ${variant}`,
         iosActivationRules: {
           NSExtensionActivationSupportsText: true,
           NSExtensionActivationSupportsWebURLWithMaxCount: 1,

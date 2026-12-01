@@ -110,10 +110,6 @@ const CLOUD_EXTRA = [
   "desktop.state.retrying",
   "desktop.retry",
   "browser.now.handedBack",
-  "desktop.control.notice",
-  "desktop.watch.notice",
-  "desktop.session.check",
-  "desktop.session.screening",
   "desktop.keyboard.field",
   "desktop.keyboard.label",
   ...["got", "copied", "tooLong", "textOnly"].map((k) => `desktop.clipboard.${k}`),
@@ -144,7 +140,7 @@ const CLOUD_EXTRA = [
   "connectAi.useAnyway",
   "outage.titleCloud",
   "outage.cloudSub",
-  ...["online", "installing", "updating", "runnerOld", "execOff", "toolOff", "preparing"].map(
+  ...["online", "installing", "runnerOld", "execOff", "toolOff", "preparing"].map(
     (k) => `aiAccounts.connect.needsCloud.${k}`,
   ),
   "agentPage.work.browserDialog.noComputerCloud",

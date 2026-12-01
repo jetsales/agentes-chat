@@ -32,6 +32,16 @@ export interface AppColors extends ThemeColors {
   badge: string;
   /** A sheet's grabber where we draw it (Android; iOS draws its own), the system's tone for it. */
   grabber: string;
+  /** The hairline between a list's rows, the system's own (`separator`): a step darker than `line2`. */
+  separator: string;
+  /** The system's secondary words (`secondaryLabel`): a row's value, beside the label. */
+  label2: string;
+  /** The system's tertiary marks (`tertiaryLabel`): a row's chevron and its menu's up-down mark. */
+  label3: string;
+  /** A list row under the finger, the system's own (`systemGray4`). */
+  rowLit: string;
+  /** A tonal fill a finger presses: a secondary button's, a segmented control's track (the system's gray, stronger in dark). */
+  tonal: string;
 }
 
 /** Light, native: what changes from the tokens. */
@@ -71,6 +81,11 @@ export function appColors(scheme: Scheme): AppColors {
       chip: darkTokens.sunken,
       badge: "#ff453a",
       grabber: "rgba(235, 235, 245, 0.3)",
+      separator: "rgba(84, 84, 88, 0.65)",
+      label2: "rgba(235, 235, 245, 0.6)",
+      label3: "rgba(235, 235, 245, 0.3)",
+      rowLit: "#3a3a3c",
+      tonal: "rgba(127, 127, 127, 0.24)",
     };
   }
   const base = { ...lightTokens, ...NATIVE_LIGHT };
@@ -84,6 +99,11 @@ export function appColors(scheme: Scheme): AppColors {
     chip: "rgba(120, 120, 128, 0.1)",
     badge: "#ff3b30",
     grabber: "rgba(60, 60, 67, 0.3)",
+    separator: "rgba(60, 60, 67, 0.29)",
+    label2: "rgba(60, 60, 67, 0.6)",
+    label3: "rgba(60, 60, 67, 0.3)",
+    rowLit: "#d1d1d6",
+    tonal: "rgba(120, 120, 128, 0.14)",
   };
 }
 
@@ -140,6 +160,30 @@ const NATIVE_LIGHT_SHADOWS: Partial<Record<ShadowName, ShadowLayer[]>> = {
 
 export function appShadows(scheme: Scheme): Record<ShadowName, ShadowLayer[]> {
   return scheme === "dark" ? tokenShadows.dark : { ...tokenShadows.light, ...NATIVE_LIGHT_SHADOWS };
+}
+
+/** An outline drawn outside a view (React Native's `outline*`), so nothing inside it moves. */
+export interface Edge {
+  readonly outlineWidth: number;
+  readonly outlineColor: string;
+  readonly outlineStyle: "solid";
+}
+
+/** `cardEdge` per scheme, made once. */
+const cardEdges = new Map<Scheme, Edge | null>();
+
+/**
+ * The cards' light edge: the ring of their `e1` shadow (its layer with no blur), as an outline. A grouped list carries
+ * it too, so lists and cards read as one family, and so does a bubble over a background.
+ */
+export function cardEdge(scheme: Scheme): Edge | null {
+  let edge = cardEdges.get(scheme);
+  if (edge === undefined) {
+    const ring = appShadows(scheme).e1.find((l) => l.blur === 0 && l.spread > 0);
+    edge = ring ? { outlineWidth: ring.spread, outlineColor: ring.color, outlineStyle: "solid" } : null;
+    cardEdges.set(scheme, edge);
+  }
+  return edge;
 }
 
 /** A `#rrggbb` color at `alpha` (0–1), as `#rrggbbaa`. */

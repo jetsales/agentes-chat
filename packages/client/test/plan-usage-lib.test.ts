@@ -14,15 +14,15 @@ import {
   accountOwner,
   accountShares,
   groupUsageAccounts,
-  kindFacts,
   loginsText,
   notSharedText,
+  noWindowsText,
   ownPlanLines,
   planMeterText,
   planModelUsage,
   SHARES_SHOWN,
   servesText,
-  shareFacts,
+  shareCells,
   splitUsage,
   usageOrderSections,
   usageShown,
@@ -364,9 +364,14 @@ describe("an agent's line under an account's bars, and whose the account is", ()
     `${key}${o ? `(${Object.values(o).join(",")})` : ""}`) as unknown as TFunction;
 
   test("the share only while a window has parts; tokens, else that it is on it now, else nothing", () => {
-    expect(shareFacts(t, "en", "week", { share: 48, tokens: 1200 })).toMatch(/^ · week 48\s?% · usageViews\.tokens\(/);
-    expect(shareFacts(t, "en", null, { share: 0, tokens: 0, now: true })).toBe(" · usageViews.usesNow");
-    expect(shareFacts(t, "en", null, { share: 0, tokens: 0 })).toBe("");
+    const cells = shareCells(t, "en", "week", { share: 48, tokens: 1200 });
+    expect(cells.share).toMatch(/^48\u00a0?%$/);
+    expect(cells.tokens).toMatch(/^usageViews\.tokens\(/);
+    expect(shareCells(t, "en", null, { share: 0, tokens: 0, now: true })).toEqual({
+      share: null,
+      tokens: "usageViews.usesNow",
+    });
+    expect(shareCells(t, "en", null, { share: 0, tokens: 0 })).toEqual({ share: null, tokens: null });
   });
 
   test("the owner by first name; no owner named, no words", () => {
@@ -498,6 +503,8 @@ describe("the quota per model of a plan whose models have limits of their own", 
   const LATER = "2026-11-14T18:00:00.000Z";
   const words: Record<string, string> = {
     "aiAccounts.usage.notShared": "{{maker}} doesn't share usage here.",
+    "aiAccounts.usage.geminiNotShared": "Google doesn't share usage here. See it in the Antigravity app.",
+    "usageViews.noWindows": "No limits read yet.",
     "usageViews.models.exhausted": "No quota left · resets {{when}}",
     "usageViews.models.exhaustedUnknown": "No quota left",
     "usageViews.models.off": "Turned off",
@@ -551,14 +558,25 @@ describe("the quota per model of a plan whose models have limits of their own", 
 
   test("a plan with no usage source names its maker; another plan or no plan invents nothing", () => {
     // MiniMax publishes no usage endpoint (`plans.ts`): nothing to list, and the line says whose usage it is.
-    expect(notSharedText(t, "minimax")).toBe("MiniMax doesn't share usage here.");
+    expect(notSharedText(t, { kind: "claude_code", provider: "minimax" })).toBe("MiniMax doesn't share usage here.");
     expect(
       planModelUsage(t, "en", withModels({ "glm-5.3": { at: NOW.toISOString(), off: true } }), "minimax", NOW),
     ).toEqual([]);
     // Plans we do read, and a computer's own sign-in (its CLI reports it), aren't "no reading".
-    expect(notSharedText(t, "opencode")).toBeNull();
-    expect(notSharedText(t, null)).toBeNull();
+    expect(notSharedText(t, { kind: "claude_code", provider: "opencode" })).toBeNull();
+    expect(notSharedText(t, { kind: "claude_code", provider: null })).toBeNull();
     expect(planModelUsage(t, "en", withModels({ "glm-5.3": { at: NOW.toISOString() } }), null, NOW)).toEqual([]);
+  });
+
+  test("a Gemini account, personal or an Enterprise seat, says Google doesn't share its usage and where to see it", () => {
+    const said = "Google doesn't share usage here. See it in the Antigravity app.";
+    for (const provider of [null, "enterprise"]) {
+      expect(notSharedText(t, { kind: "antigravity", provider })).toBe(said);
+      expect(noWindowsText(t, { kind: "antigravity", provider, agents: [] })).toBe(said);
+    }
+    expect(noWindowsText(t, { kind: "claude_code", provider: null, agents: [{} as never] })).toBe(
+      "No limits read yet.",
+    );
   });
 });
 
@@ -598,6 +616,21 @@ describe("usageOrderSections: the usage list by order of use", () => {
     expect(ids(usageOrderSections(rows, [group("m1", "claude_code", ["a", "z"])]))).toEqual([[null, ["a", "b"]]]);
     expect(ids(usageOrderSections(rows, undefined))).toEqual([[null, ["a", "b"]]]);
   });
+
+  test("a row stands at its account's place, whichever of the account's logins it goes by", () => {
+    const placed: AccountOrderGroup = {
+      machineId: "m1",
+      computer: "MacBook",
+      kind: "claude_code",
+      accounts: [
+        { id: "t1", sameAs: "t1" },
+        { id: "p", sameAs: "p" },
+        { id: "t2", sameAs: "t1" },
+      ] as AccountOrderGroup["accounts"],
+    };
+    const rows = [row("m1", "claude_code", "p"), row("m1", "claude_code", "t2")];
+    expect(ids(usageOrderSections(rows, [placed]))).toEqual([["m1:claude_code", ["t2", "p"]]]);
+  });
 });
 
 describe("an account's use by kind", () => {
@@ -619,15 +652,15 @@ describe("an account's use by kind", () => {
   test("a kind with a share of the week but no tokens this month (a week that began last month) stays listed", () => {
     const kinds = accountKinds({ kinds: [{ kind: "handoffs", tokens: 0, percent: 37 }] });
     expect(kinds.map((k) => k.kind)).toEqual(["handoffs"]);
-    expect(kindFacts(t, "en", "week", { percent: 37, tokens: 0 })).toBe(" · week\u00a037%");
+    const cells = shareCells(t, "en", "week", { share: 37, tokens: 0 });
+    expect(cells.share).toMatch(/^37\u00a0?%$/);
+    expect(cells.tokens).toBeNull();
   });
 
-  test("each fact stays whole: no breaking space inside one, a plain space around the dots", () => {
-    const facts = kindFacts(t, "en", "week", { percent: 37, tokens: 6_900_000 });
-    expect(facts.startsWith(" · week\u00a037")).toBe(true);
-    const [, share, tokens] = facts.split(" · ");
-    expect(share).not.toContain(" ");
-    expect(tokens).not.toContain(" ");
-    expect(kindFacts(t, "en", null, { percent: null, tokens: 0 })).toBe("");
+  test("each cell stays whole: no breaking space inside one", () => {
+    const cells = shareCells(t, "en", "week", { share: 37, tokens: 6_900_000 });
+    expect(cells.share).not.toContain(" ");
+    expect(cells.tokens).not.toContain(" ");
+    expect(shareCells(t, "en", null, { share: null, tokens: 0 })).toEqual({ share: null, tokens: null });
   });
 });

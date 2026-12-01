@@ -6,7 +6,9 @@ name: iOS build
 # its share extension with the App Store Connect API key. The one development certificate it signs the archive with
 # is kept as a secret and put in the runner's keychain: left to make one, Xcode made a new certificate on every
 # runner (each a fresh machine, the key gone with it) until the account ran out of them.
-# Production only: testers get builds through TestFlight.
+# Production only: testers get builds through TestFlight. Each run on main with `release` = fix/feature/major first
+# raises the iPhone's version (apps/mobile/versions.json's ios), commits it and tags ios-v<version> on main, as the
+# desktop app's release does; the Android build raises its own. A branch builds the current version.
 # Runs only by hand (Actions → Run workflow). See apps/mobile/README.md, "iOS on GitHub Actions".
 #
 # Secrets (repository settings, never in the repo):
@@ -24,6 +26,19 @@ on:
         description: "Send to TestFlight"
         type: boolean
         default: true
+      release:
+        description: "fix = 0.0.x, feature = 0.x.0, major = x.0.0; none = build the current version (a branch always does)"
+        type: choice
+        options: [fix, feature, major, none]
+        default: fix
+      notes:
+        description: "Release notes (optional; default = commit subjects since the last release)"
+        type: string
+        required: false
+      simulator:
+        description: "Build for the iOS Simulator instead (Release, unsigned, with the timing log on): kept as the run's artifact, nothing goes to TestFlight"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,12 +52,43 @@ defaults:
     shell: bash
 
 jobs:
+  # Before any build, so a failed bump costs no build minutes. On main with `release` = fix/feature/major the version
+  # goes up (apps/mobile/versions.json's ios, the other store's untouched), committed and tagged ios-v<version>
+  # on main, as the desktop app's (desktop.yml); elsewhere, with none, or a build kept as an artifact (no upload), the build carries the current version.
+  version:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      ref: ${{ steps.version.outputs.ref }}
+    steps:
+      # main only takes pull requests; the release's deploy key is the one push the ruleset lets through.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - id: version
+        uses: ./.github/actions/mobile-version
+        with:
+          platform: ios
+          release: ${{ inputs.upload && !inputs.simulator && inputs.release || 'none' }}
+          notes: ${{ inputs.notes }}
+          deploy-key-set: ${{ secrets.RELEASE_DEPLOY_KEY != '' }}
+
   build:
-    # CI_RUNNER_MACOS names another macOS runner. The App Store takes only builds made with a current Xcode.
-    runs-on: ${{ vars.CI_RUNNER_MACOS || 'macos-26' }}
+    needs: version
+    # CI_RUNNER_MACOS names another macOS runner. The App Store takes only builds made with a current Xcode, and the
+    # iPhone Duo's layout (the fold's reserved region, its side controls) needs the iOS 27.1 SDK: Xcode 27 (ADR 0212).
+    runs-on: ${{ vars.CI_RUNNER_MACOS || 'xcode-27' }}
     timeout-minutes: 90
     env:
       APP_VARIANT: production
+      APP_PLATFORM: ios
+      # A Simulator build measures the app: its JavaScript logs the startup marks (`src/lib/perf.ts`), read from the
+      # Simulator's log. Store builds never set it.
+      EXPO_PUBLIC_PERF_LOG: ${{ inputs.simulator && '1' || '' }}
     steps:
       # Fails in seconds, before anything is installed, when the key isn't there.
       - name: Apple secrets are set
@@ -58,7 +104,10 @@ jobs:
             if [ -z "$value" ] || [ "$value" = PLACEHOLDER ]; then echo "::error::Secret $name is not set"; missing=1; fi
           done
           if [ "$missing" = 1 ]; then echo "See apps/mobile/README.md, \"iOS on GitHub Actions\"."; exit 1; fi
+      # The release's commit (the raised version), or the run's own.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: package.json
@@ -90,6 +139,7 @@ jobs:
       # Written only now, after the dependencies' install scripts and CocoaPods ran: to the runner's temp folder,
       # outside the checkout, and deleted at the end.
       - name: App Store Connect key
+        if: ${{ !inputs.simulator }}
         env:
           ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
         run: |
@@ -97,6 +147,7 @@ jobs:
           chmod 600 "$RUNNER_TEMP/AuthKey.p8"
       # The kept development certificate in a keychain of the run's own: automatic signing finds it and makes none.
       - name: Signing certificate
+        if: ${{ !inputs.simulator }}
         env:
           IOS_DEV_CERT_P12: ${{ secrets.IOS_DEV_CERT_P12 }}
           IOS_DEV_CERT_PASSWORD: ${{ secrets.IOS_DEV_CERT_PASSWORD }}
@@ -119,6 +170,7 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           security find-identity -v -p codesigning "$keychain" | tail -1
       - name: Archive
+        if: ${{ !inputs.simulator }}
         working-directory: apps/mobile/ios
         env:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
@@ -140,6 +192,7 @@ jobs:
           test -d "$RUNNER_TEMP/app.xcarchive"
       # With "Send to TestFlight", Xcode uploads the build itself; without it, the .ipa is written to the folder.
       - name: Export
+        if: ${{ !inputs.simulator }}
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
@@ -167,8 +220,34 @@ jobs:
           if [ "$UPLOAD" = true ]; then
             echo "::notice::Build $IOS_BUILD_NUMBER sent to App Store Connect; it shows in TestFlight once Apple processes it."
           fi
+      # For the Simulator: a Release build for Apple silicon, signed to run locally (no certificate, no profile), its
+      # .app zipped as the run's artifact (`xcrun simctl install booted <app>`).
+      - name: Simulator build
+        if: ${{ inputs.simulator }}
+        working-directory: apps/mobile/ios
+        run: |
+          set -o pipefail
+          workspace=$(ls -d *.xcworkspace | head -1)
+          scheme="${workspace%.xcworkspace}"
+          xcodebuild build \
+            -workspace "$workspace" -scheme "$scheme" -configuration Release \
+            -sdk iphonesimulator -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/sim" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
+            > "$RUNNER_TEMP/sim.log" 2>&1 || { tail -300 "$RUNNER_TEMP/sim.log"; exit 1; }
+          tail -20 "$RUNNER_TEMP/sim.log"
+          app=$(ls -d "$RUNNER_TEMP"/sim/Build/Products/Release-iphonesimulator/*.app | head -1)
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/simulator.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !inputs.upload }}
+        if: ${{ inputs.simulator }}
+        with:
+          name: ios-simulator-${{ env.IOS_BUILD_NUMBER }}
+          path: ${{ runner.temp }}/simulator.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.upload && !inputs.simulator }}
         with:
           name: ios-${{ env.IOS_BUILD_NUMBER }}
           path: ${{ runner.temp }}/export/*.ipa

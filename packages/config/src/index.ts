@@ -1,4 +1,5 @@
 import { createECDH } from "node:crypto";
+import type { z } from "zod";
 import { type Config, configSchema, envVars } from "./schema";
 
 export { composioAuthConfigs, connectorOAuthApps, githubAppConfig, mcpCallerIdentity } from "./connectors";
@@ -72,6 +73,18 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   for (const other of ["OPERATOR_API_TOKEN", "OPERATOR_API_READ_TOKEN"] as const) {
     if (config.OPERATOR_API_REVEAL_TOKEN && config.OPERATOR_API_REVEAL_TOKEN === config[other]) {
       throw new ConfigError([`OPERATOR_API_REVEAL_TOKEN must differ from ${other}`]);
+    }
+  }
+  if (config.SURFACE_BRIDGE_TOKEN && !(config.SURFACE_NAME && config.SURFACE_OPEN_URL)) {
+    throw new ConfigError(["SURFACE_BRIDGE_TOKEN needs SURFACE_NAME and SURFACE_OPEN_URL"]);
+  }
+  if (!config.SURFACE_BRIDGE_TOKEN && (config.SURFACE_NAME || config.SURFACE_OPEN_URL || config.SURFACE_ONLY)) {
+    throw new ConfigError(["SURFACE_NAME, SURFACE_OPEN_URL and SURFACE_ONLY need SURFACE_BRIDGE_TOKEN"]);
+  }
+  // Equal to one of them, a single token would open both doors, and each must reach only its own.
+  for (const other of ["OPERATOR_API_TOKEN", "OPERATOR_API_READ_TOKEN", "OPERATOR_API_REVEAL_TOKEN"] as const) {
+    if (config.SURFACE_BRIDGE_TOKEN && config.SURFACE_BRIDGE_TOKEN === config[other]) {
+      throw new ConfigError([`SURFACE_BRIDGE_TOKEN must differ from ${other}`]);
     }
   }
   if (config.MACHINE_PROVISIONING === "external" && config.HOST_COMPUTER_TOKEN) {
@@ -151,6 +164,31 @@ export function redactConfig(config: Config): Record<string, unknown> {
       return [key, def.secret ? "********" : value];
     }),
   );
+}
+
+/** Settings a problem report gives by value: modes, never anything a person typed. */
+const REPORTED_VALUES = new Set(["TELEMETRY", "INSTALL_MODE", "NODE_ENV", "LOG_LEVEL", "MACHINE_PROVISIONING"]);
+
+/**
+ * Which settings differ from their defaults, for a problem report: `config.<NAME>: "set"`, never the value (a few
+ * modes excepted), and `config.publicUrl` as `https`, `http` or `loopback`, never the host.
+ */
+export function configFacts(config: Config): Record<string, string> {
+  const facts: Record<string, string> = {};
+  for (const [key, def] of Object.entries(envVars)) {
+    if (key === "PUBLIC_URL") continue;
+    const value = (config as Record<string, unknown>)[key];
+    const fallback = (def.schema as z.ZodType).safeParse(undefined);
+    const isDefault = fallback.success
+      ? JSON.stringify(fallback.data) === JSON.stringify(value)
+      : value === undefined || value === "";
+    if (isDefault) continue;
+    facts[`config.${key}`] = REPORTED_VALUES.has(key) && typeof value === "string" ? value : "set";
+  }
+  const url = new URL(config.PUBLIC_URL);
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  facts["config.publicUrl"] = loopback ? "loopback" : url.protocol === "https:" ? "https" : "http";
+  return facts;
 }
 
 /**

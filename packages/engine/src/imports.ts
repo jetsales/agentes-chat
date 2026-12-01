@@ -1,10 +1,12 @@
 import type { BlobStoreResolver, PubSub } from "@agenteschat/adapters";
 import { and, type Database, eq, inArray, isNull, like, or, schema, sql } from "@agenteschat/db";
 import { isCustomModel, isKnownModel, isOpenRouterModel } from "@agenteschat/providers";
+import { ROUTINE_PROMPT_MAX } from "@agenteschat/tokens/routines";
 import { driveFolder, isIdHandle, isSecretFile } from "@agenteschat/ui/names";
 import { createAgent, freeHandle, HANDLE_PATTERN, updateAgent } from "./agents";
 import { type AgentAppearance, setAgentAppearance, validateAppearance } from "./appearance";
 import { ARTIFACT_LIMITS, type ArtifactDeps, createFileArtifact } from "./artifacts";
+import { managesAgent, REACH_COLUMNS } from "./audience";
 import { recordAudit } from "./audit";
 import { addChannelMember, CHANNEL_NAME_PATTERN, createChannel } from "./channels";
 import type { ConnectorTriggerDeps } from "./connector-triggers";
@@ -12,7 +14,7 @@ import { addContextItemByPerson, editContextItem, holdsSecret, looksLikeSecret }
 import { nextCronTime, zonedParts } from "./cron";
 import { sha256 } from "./crypto";
 import { ConflictError, NotFoundError, ValidationError } from "./errors";
-import { can, requirePermission } from "./organizations";
+import { requirePermission } from "./organizations";
 import type { RoutineHookConfig } from "./routine-hooks";
 import { createRoutine, type RoutineDeps, type RoutineTriggerInput, routineTimezone, updateRoutine } from "./routines";
 import { localDate, nextOccurrence, normalizeRule, type ScheduleRule } from "./rrule";
@@ -33,16 +35,19 @@ export interface MigrationBundle {
   routines: BundleRoutine[];
   notes: BundleNote[];
   todo: {
-    kind: "connection" | "app" | "secret" | "model" | "file" | "webhook";
+    kind: "connection" | "app" | "secret" | "model" | "file" | "path" | "webhook";
     label: string;
     url?: string;
     agents: string[];
   }[];
-  leftOut: { kind: string; label: string }[];
+  /** What stays behind, with why when the export knows (`reason`: a code such as `private_or_archived_channel`). */
+  leftOut: { kind: string; label: string; reason?: string }[];
 }
 
 export interface BundleAgent {
   key: string;
+  /** The workspace's right hand (ADR 0137): never made by an import, what it brings lands on the importer's own. */
+  builtin?: "right_hand";
   name: string;
   handle: string;
   role: string;
@@ -164,7 +169,7 @@ const FIELD = {
   channelName: 80,
   topic: 500,
   routineName: 120,
-  prompt: 10_000,
+  prompt: ROUTINE_PROMPT_MAX,
   noteTitle: 300,
   note: 8000,
 };
@@ -193,6 +198,8 @@ export interface ImportState {
   skills: Map<string, string>;
   /** Channel names (archived ones and DMs too) → id; `open`: a live public channel agents can join. */
   channels: Map<string, { id: string; open: boolean }>;
+  /** This workspace's right hand (ADR 0137), where a bundle's right hand lands. */
+  rightHand: string | null;
   now: Date;
 }
 
@@ -391,7 +398,7 @@ export function planImport(input: ImportInput, state: ImportState): { items: Pla
   };
   // Every agent is read first, picked or not, so the handle a new one gets never depends on the pick.
   const read = new Map<string, ReturnType<typeof readAgent>>();
-  for (const a of bundle.agents) if (!read.has(a.key)) read.set(a.key, readAgent(a));
+  for (const a of bundle.agents) if (!a.builtin && !read.has(a.key)) read.set(a.key, readAgent(a));
   // The handles someone chose in the other app come first: one made from a name never takes them. An id the
   // other app gave its agent is no handle, so that agent gets one from its name.
   const handles = new Set(state.handles);
@@ -407,6 +414,14 @@ export function planImport(input: ImportInput, state: ImportState): { items: Pla
     }
   }
   for (const a of bundle.agents) {
+    // Every workspace has its own right hand: an import never makes one, it brings its routines and notes to this one.
+    if (a.builtin === "right_hand") {
+      if (!take("agent", a.key)) continue;
+      const item = { kind: "agent" as const, key: a.key, label: a.name || a.handle || a.key, hash: "" };
+      if (state.rightHand) add({ ...item, action: "unchanged", targetId: state.rightHand });
+      else skip(item, "invalid");
+      continue;
+    }
     const r = read.get(a.key);
     if (!r || !take("agent", a.key)) continue;
     // The model is chosen here when the agent is created (onboarding picks one the workspace's key runs):
@@ -597,6 +612,7 @@ export async function loadImportState(
         handle: agents.handle,
         previousHandles: agents.previousHandles,
         archivedAt: agents.archivedAt,
+        builtin: agents.builtin,
       })
       .from(agents)
       .where(eq(agents.orgId, orgId)),
@@ -674,6 +690,7 @@ export async function loadImportState(
         { id: c.id, open: c.kind === "channel" && c.visibility === "public" && c.archivedAt === null },
       ]),
     ),
+    rightHand: agentRows.find((a) => a.builtin === "right_hand")?.id ?? null,
     now,
   };
 }
@@ -741,6 +758,7 @@ export async function applyImport(
     note: new Map(),
   };
   for (const m of state.made.values()) if (m.live) ids[m.kind].set(m.key, m.targetId);
+  for (const i of plan.items) if (i.action === "unchanged" && i.targetId) ids[i.kind].set(i.key, i.targetId);
   const remember = async (item: PlannedItem, targetId: string, adopted = false) => {
     ids[item.kind].set(item.key, targetId);
     item.targetId = targetId;
@@ -989,7 +1007,7 @@ function driveTitle(folder: string, path: string) {
  * trash, whatever its folder is named now) stays as it was: `exists`, so importing again never overwrites. Never a credential store, by its name (`isSecretFile`) or
  * by what it holds, whatever its type (`holdsSecret`: a private key, or a key or a password in its text, as for
  * memory). The Drive's limits apply: 50 MB a file, the workspace's storage and daily uploads (409 `storage.full`,
- * `storage.daily_full`). Who may import, into an agent their own import brought (or anyone's, who manages agents).
+ * `storage.daily_full`). Who may import, into an agent their own import brought (or one they manage).
  */
 export async function copyImportedFile(
   deps: ArtifactDeps,
@@ -1006,8 +1024,14 @@ export async function copyImportedFile(
 ): Promise<{ status: "created" | "exists"; artifactId: string; title: string; folder: string }> {
   const { db } = deps;
   const membership = await requirePermission(db, actorId, orgId, "create_agents");
-  // The file is credited to the agent: only into one this person's import brought, unless they manage agents.
-  if (!can(membership, "manage_agents")) {
+  const [agent] = await db
+    .select({ name: agents.name, ...REACH_COLUMNS })
+    .from(agents)
+    .where(and(eq(agents.id, input.agentId), eq(agents.orgId, orgId), isNull(agents.deletedAt)));
+  if (!agent) throw new NotFoundError("Agent not found");
+  // The file is credited to the agent: only into one this person's import brought, unless they manage that agent
+  // (`managesAgent`, ADR 0085 addendum of 2026-11-17).
+  if (!managesAgent(agent, actorId, membership)) {
     const [mine] = await db
       .select({ id: importItems.id })
       .from(importItems)
@@ -1031,11 +1055,6 @@ export async function copyImportedFile(
   if (isSecretFile(path) || isSecretFile(name) || holdsSecret(input.bytes)) {
     throw new ValidationError("files with keys or sign-ins are never copied to the Drive", "import.secret_file");
   }
-  const [agent] = await db
-    .select({ name: agents.name })
-    .from(agents)
-    .where(and(eq(agents.id, input.agentId), eq(agents.orgId, orgId), isNull(agents.deletedAt)));
-  if (!agent) throw new NotFoundError("Agent not found");
   const folder = driveFolder(agent.name);
   // Trimmed as the Drive stores titles. What the agent already has at this path, whatever its folder is named now.
   const title = driveTitle(folder, path).trim();

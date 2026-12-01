@@ -2,13 +2,12 @@ import { useTranslation } from "react-i18next";
 import { StyleSheet, View } from "react-native";
 import { Count, Icon, PressScale } from "@/ui";
 import { useColors, useDirectory } from "../shared/hooks";
-import { tapHaptic } from "../shared/parts";
 import { useAgentTasks } from "./hooks";
 import { type AgentTaskView, tasksBadge } from "./logic";
 import { TaskMark, useAgentColor } from "./parts";
 
 /** While an agent's DM is open its tasks are asked again this often (its work there also comes live). */
-const DM_POLL_MS = 5_000;
+const DM_POLL_MS = 15_000;
 
 /** An agent's tasks for its DM's header: null while it has none (or for no agent). */
 export function useDmAgentTasks(agentId: string | null) {
@@ -40,10 +39,8 @@ export function AgentTasksButton({
   return (
     <PressScale
       to={0.9}
-      onPress={() => {
-        tapHaptic();
-        onPress();
-      }}
+      // PressScale's own light haptic is the press's one buzz.
+      onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={label}
       hitSlop={4}

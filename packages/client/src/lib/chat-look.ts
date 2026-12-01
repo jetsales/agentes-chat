@@ -21,6 +21,18 @@ export type ChatOpenAt = (typeof CHAT_OPEN_AT)[number];
  */
 export const CHAT_TEXT_SIZES = ["xs", "sm", "md", "lg", "xl"] as const;
 export type ChatTextSize = (typeof CHAT_TEXT_SIZES)[number];
+/**
+ * The sidebar's list of people and agents: `detailed` has a big face, the role as a tag, the time and the last message
+ * under the name (the phone's home); `compact` is one line, a small face and the role as a tag at the end.
+ */
+export const CHAT_LIST_STYLES = ["detailed", "compact"] as const;
+export type ChatListStyle = (typeof CHAT_LIST_STYLES)[number];
+/**
+ * Where the sidebar lists agents: `dms` with the people in Mensagens diretas, `sections` in Agentes and a part per
+ * sector, as the sidebar did before ADR 0260.
+ */
+export const CHAT_AGENT_LISTS = ["dms", "sections"] as const;
+export type ChatAgentList = (typeof CHAT_AGENT_LISTS)[number];
 
 /** Only what the person chose: a key not here follows the defaults below, so they can change for everyone else. */
 export interface ChatPrefs {
@@ -30,6 +42,10 @@ export interface ChatPrefs {
   dmTone?: ChatTone;
   openAt?: ChatOpenAt;
   textSize?: ChatTextSize;
+  /** The sidebar's list of people and agents (`CHAT_LIST_STYLES`). */
+  listStyle?: ChatListStyle;
+  /** Where the sidebar lists agents (`CHAT_AGENT_LISTS`). */
+  agentList?: ChatAgentList;
   /** Show every message in full, without folding it behind See more. */
   fullMessages?: boolean;
   /** "Always send": a report an agent offers about the app goes with its reply, without asking me. */
@@ -47,12 +63,18 @@ export const DEFAULT_CHAT_TONE: ChatTone = "light";
 /** Owner's decision: smaller words than before the setting existed, which `lg` comes close to. */
 export const DEFAULT_TEXT_SIZE: ChatTextSize = "md";
 /**
- * Owner's decision: a conversation opens at its latest message, at once, with no wait for the fresh page and no
- * scroll up to a "New" line. Only an explicit `openAt` is stored, so whoever picked "read" keeps it.
+ * Owner's decision: a conversation opens where the person stopped reading, at a "New" line. Only an explicit `openAt`
+ * is stored, so whoever picked "latest" keeps it.
  */
-export const DEFAULT_OPEN_AT: ChatOpenAt = "latest";
+export const DEFAULT_OPEN_AT: ChatOpenAt = "read";
 
 export const textSizeOf = (prefs: ChatPrefs | undefined): ChatTextSize => prefs?.textSize ?? DEFAULT_TEXT_SIZE;
+/** Owner's decision: the list reads like the phone's home, the last message under each name. */
+export const DEFAULT_LIST_STYLE: ChatListStyle = "detailed";
+export const listStyleOf = (prefs: ChatPrefs | undefined): ChatListStyle => prefs?.listStyle ?? DEFAULT_LIST_STYLE;
+/** Owner's decision (ADR 0260): agents sit with the people in Mensagens diretas unless the person moves them out. */
+export const DEFAULT_AGENT_LIST: ChatAgentList = "dms";
+export const agentListOf = (prefs: ChatPrefs | undefined): ChatAgentList => prefs?.agentList ?? DEFAULT_AGENT_LIST;
 export const openAtOf = (prefs: ChatPrefs | undefined): ChatOpenAt => prefs?.openAt ?? DEFAULT_OPEN_AT;
 
 /**
@@ -75,22 +97,36 @@ export const CHAT_RHYTHM: Record<ChatStyle, { part: number; turn: number; card: 
  */
 export const PERSONAL_CHANNEL_STYLE: ChatStyle = "bubbles";
 
-/** A channel's look for whoever hasn't chosen, by the workspace's mode. */
-export const defaultChannelStyle = (personal = false): ChatStyle =>
-  personal ? PERSONAL_CHANNEL_STYLE : DEFAULT_CHANNEL_STYLE;
+/**
+ * Owner's decision: on the phone a channel opens in bubbles too, as a chat app's conversations do; the web keeps the
+ * one log (`DEFAULT_CHANNEL_STYLE`). A look the person picks is theirs on every device.
+ */
+export const PHONE_CHANNEL_STYLE: ChatStyle = "bubbles";
+
+/** Where a conversation is drawn: the phone's channels have their own default (`PHONE_CHANNEL_STYLE`). */
+export type ChatSurface = "web" | "phone";
+
+/** A channel's look for whoever hasn't chosen, by the workspace's mode and where it is drawn. */
+export const defaultChannelStyle = (personal = false, surface: ChatSurface = "web"): ChatStyle =>
+  personal ? PERSONAL_CHANNEL_STYLE : surface === "phone" ? PHONE_CHANNEL_STYLE : DEFAULT_CHANNEL_STYLE;
 
 /**
  * What a conversation shows. A DM has two speakers; anything with more, or with no one person across, is a channel.
- * `personal`: the workspace is personal (ADR 0159), where a channel opens in bubbles too; the person's choice wins.
+ * `personal`: the workspace is personal (ADR 0159), where a channel opens in bubbles too; `surface`: the phone's
+ * channels open in bubbles as well. The person's choice wins.
  */
 export function chatLookOf(
   prefs: ChatPrefs | undefined,
   dm: boolean,
   personal = false,
+  surface: ChatSurface = "web",
 ): { style: ChatStyle; tone: ChatTone } {
   return dm
     ? { style: prefs?.dmStyle ?? DEFAULT_DM_STYLE, tone: prefs?.dmTone ?? DEFAULT_CHAT_TONE }
-    : { style: prefs?.channelStyle ?? defaultChannelStyle(personal), tone: prefs?.channelTone ?? DEFAULT_CHAT_TONE };
+    : {
+        style: prefs?.channelStyle ?? defaultChannelStyle(personal, surface),
+        tone: prefs?.channelTone ?? DEFAULT_CHAT_TONE,
+      };
 }
 
 /** Whether my own rows stand apart on the right. In the others, a row of mine is a row like anyone's. */

@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import {
+  agentListOf,
   CHAT_TEXT_SIZES,
   chatLookOf,
   facesShown,
   firstUnreadId,
+  listStyleOf,
   mineOnRight,
   openAtOf,
   opensAtLastRead,
@@ -18,6 +20,18 @@ test("Tamanho do texto: five steps, smallest first, the middle one until the per
   expect(textSizeOf({ textSize: "xs" })).toBe("xs");
 });
 
+test("the sidebar's list: detailed until the person picks", () => {
+  expect(listStyleOf(undefined)).toBe("detailed");
+  expect(listStyleOf({ textSize: "xs" })).toBe("detailed");
+  expect(listStyleOf({ listStyle: "compact" })).toBe("compact");
+});
+
+test("the sidebar's agents: with the people in Mensagens diretas until the person moves them apart", () => {
+  expect(agentListOf(undefined)).toBe("dms");
+  expect(agentListOf({ listStyle: "compact" })).toBe("dms");
+  expect(agentListOf({ agentList: "sections" })).toBe("sections");
+});
+
 const said = (id: string, author: { type: "person" | "agent"; id: string }, createdAt: string) => ({
   id,
   author,
@@ -27,6 +41,12 @@ const said = (id: string, author: { type: "person" | "agent"; id: string }, crea
 test("whoever hasn't chosen: channels on the left, DMs in light bubbles", () => {
   expect(chatLookOf(undefined, false)).toEqual({ style: "left", tone: "light" });
   expect(chatLookOf({}, true)).toEqual({ style: "bubbles", tone: "light" });
+});
+
+test("on the phone a channel opens in bubbles too; the person's choice still wins on every device", () => {
+  expect(chatLookOf(undefined, false, false, "phone")).toEqual({ style: "bubbles", tone: "light" });
+  expect(chatLookOf({ channelStyle: "left" }, false, false, "phone")).toEqual({ style: "left", tone: "light" });
+  expect(chatLookOf({}, true, false, "phone")).toEqual({ style: "bubbles", tone: "light" });
 });
 
 test("in a personal workspace every conversation opens in bubbles; a team's channels stay on the left (ADR 0159)", () => {
@@ -64,15 +84,15 @@ test("a DM drops the other side's face where my rows keep the right side; channe
   expect(styles.map((s) => facesShown(s, false))).toEqual([true, true, true, true]);
 });
 
-test("it opens at the newest message until the person picks the last read, and that only with something unread", () => {
-  expect(openAtOf(undefined)).toBe("latest");
-  expect(openAtOf({ dmStyle: "left" })).toBe("latest");
-  expect(openAtOf({ openAt: "read" })).toBe("read");
-  expect(opensAtLastRead(undefined, 3)).toBe(false);
-  expect(opensAtLastRead({}, 3)).toBe(false);
-  expect(opensAtLastRead({ openAt: "latest" }, 3)).toBe(false);
-  // An explicit choice of the last read message stays theirs.
+test("it opens at the last read message until the person picks the newest, and only with something unread", () => {
+  expect(openAtOf(undefined)).toBe("read");
+  expect(openAtOf({ dmStyle: "left" })).toBe("read");
+  expect(openAtOf({ openAt: "latest" })).toBe("latest");
+  expect(opensAtLastRead(undefined, 3)).toBe(true);
+  expect(opensAtLastRead({}, 3)).toBe(true);
   expect(opensAtLastRead({ openAt: "read" }, 3)).toBe(true);
+  // An explicit choice of the newest message stays theirs.
+  expect(opensAtLastRead({ openAt: "latest" }, 3)).toBe(false);
   expect(opensAtLastRead(undefined, 0)).toBe(false);
   expect(opensAtLastRead({ openAt: "read" }, 0)).toBe(false);
 });
