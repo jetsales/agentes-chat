@@ -1,4 +1,4 @@
-import { canTalk } from "@agenteschat/client/lib/audience";
+import { canTalk, writesDm } from "@agenteschat/client/lib/audience";
 import { LinearGradient } from "expo-linear-gradient";
 import type { ComponentProps, ComponentRef, RefObject } from "react";
 import { useTranslation } from "react-i18next";
@@ -16,7 +16,7 @@ import type { useComposerRequest } from "../composer-request";
 import { insertRef, refQuery } from "../mentions";
 import { NoAiBanner } from "../NoAiBanner";
 import type { noAiBanner } from "../no-ai-banner";
-import { AgentLocked, UnavailableLines } from "../ReachLines";
+import { AgentLocked, AgentNoDm, UnavailableLines } from "../ReachLines";
 import { TeamStalledLine } from "../TeamStalledLine";
 import { withOpacity } from "../turn";
 import type { ListPlacement } from "./ChatList";
@@ -27,7 +27,7 @@ import type { ChatRows } from "./useChatRows";
 import type { ChatSend } from "./useChatSend";
 import type { ConversationActions } from "./useConversationActions";
 import type { FollowEnd } from "./useFollowEnd";
-import { LineAskBar, LiveWorkingLine } from "./work-line";
+import { LineAskBar, LiveTypingLine, LiveWorkingLine } from "./work-line";
 
 const COMPOSER_INPUT_ID = "chat-composer";
 
@@ -96,6 +96,7 @@ export function ChatDock({
   channelId,
   prefill,
   captionBack,
+  quoteInsert,
   replyAt,
   composerBanner,
   composerAttachments,
@@ -104,6 +105,7 @@ export function ChatDock({
   longFromField,
   mentionCard,
   onType,
+  onText,
   onFocusField,
   orgId,
   dmAgentId,
@@ -111,7 +113,6 @@ export function ChatDock({
   voiceOn,
   afterVoice,
   voiceFromField,
-  voiceTakeBack,
   voiceAsk,
   onRecording,
   admin,
@@ -149,6 +150,7 @@ export function ChatDock({
     | "plusFromField"
     | "composerMedia"
     | "captionBack"
+    | "quoteInsert"
     | "replyAt"
     | "composerBanner"
     | "composerAttachments"
@@ -157,12 +159,12 @@ export function ChatDock({
     | "longFromField"
     | "mentionCard"
     | "onType"
+    | "onText"
     | "onFocusField"
     | "quote"
     | "voiceOn"
     | "afterVoice"
     | "voiceFromField"
-    | "voiceTakeBack"
     | "voiceAsk"
     | "onRecording"
   > & {
@@ -274,14 +276,15 @@ export function ChatDock({
             runs={runs}
             consults={lineBase}
             consultData={consultData}
-            typing={live.typing}
-            meId={meId}
-            threadId={threadId}
             onSeeConsult={seeConsult}
             onOpenBrowser={openBrowserLine}
             stop={lineStop}
             rest={returnLine}
           />
+        ) : null}
+        {/* People typing or recording, right above the composer: never inside the agents' working line. */}
+        {member && !awayAsk && !waitingFirst ? (
+          <LiveTypingLine typing={live.typing} meId={meId} threadId={threadId} />
         ) : null}
         {org?.deletion ? (
           // Being deleted, it reads as ever and takes no message, nor anyone joining (ADR 0088 §7).
@@ -290,6 +293,9 @@ export function ChatDock({
           </Text>
         ) : member && dmAgent && !canTalk(dmAgent) ? (
           <AgentLocked agent={dmAgent} />
+        ) : member && dmAgent && !writesDm(org, dmAgent) ? (
+          // My roles don't write to agents in DMs (ADR 0085 addendum of 2026-12-02): the history stays readable.
+          <AgentNoDm agent={dmAgent} />
         ) : member && channel?.can?.post === false ? (
           // The channel's exceptions keep me from sending here (ADR 0134): reading stays open.
           <Text variant="footnote" tone="muted" style={styles.readOnly}>
@@ -310,6 +316,7 @@ export function ChatDock({
               mentionAt={refQuery}
               insertMention={insertRef}
               prefill={prefill ?? captionBack}
+              insert={quoteInsert}
               focusAt={replyAt}
               banner={composerBanner}
               attachments={composerAttachments}
@@ -317,6 +324,7 @@ export function ChatDock({
               {...(canAttach ? { onLongAsFile: longFromField } : {})}
               mention={mentionCard}
               onType={onType}
+              onText={onText}
               onFocusField={onFocusField}
               orgId={orgId}
               channelId={channelId}
@@ -327,7 +335,6 @@ export function ChatDock({
               voiceOn={voiceOn}
               onVoiceSent={afterVoice}
               prepareVoice={voiceFromField}
-              voiceTakeBack={voiceTakeBack}
               voiceAsk={voiceAsk}
               onRecording={onRecording}
             />

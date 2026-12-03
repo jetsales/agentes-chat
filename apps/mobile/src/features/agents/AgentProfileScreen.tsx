@@ -2,6 +2,7 @@ import {
   type Agent,
   keys,
   type Memory,
+  type NotebookPage,
   useAgentAccess,
   useAgentBrain,
   useAgentDetail,
@@ -16,8 +17,10 @@ import {
   useMemoryAction,
   useModelLabel,
   useModels,
+  useNotebook,
   useRemoveApprovalRule,
   useRoles,
+  useSaveNotebook,
   useTakeConnectionOffAgent,
   useUsage,
 } from "@agenteschat/client";
@@ -30,15 +33,17 @@ import {
   editsAgent,
   managesAgent,
   seesDetails,
+  writesDm,
 } from "@agenteschat/client/lib/audience";
 import { brainLine } from "@agenteschat/client/lib/brain";
 import { effortLevel } from "@agenteschat/client/lib/brain-advanced";
 import { personalOfText } from "@agenteschat/client/lib/connected";
 import { modelUnpriced } from "@agenteschat/client/lib/endpoints";
 import { FIELD_LIMITS } from "@agenteschat/client/lib/field-limits";
-import { formatPercent, timeLeft } from "@agenteschat/client/lib/format";
+import { formatPercent } from "@agenteschat/client/lib/format";
 import { agentGrammar } from "@agenteschat/client/lib/grammar";
 import { agentPlan, aiStateOf, planLabel, planOfAccount } from "@agenteschat/client/lib/no-ai";
+import { notebookPages } from "@agenteschat/client/lib/notebook";
 import { can } from "@agenteschat/client/lib/permissions";
 import { planMeterText, usageShown } from "@agenteschat/client/lib/plan-usage";
 import { memoryLine } from "@agenteschat/client/lib/proposals";
@@ -109,7 +114,7 @@ import { useReadableSide } from "@/ui/pane";
 import { openAgentAi } from "../ai/AgentAiScreen";
 import { openConnectAi } from "../ai/NoAiCard";
 import { usePlanHold } from "../ai/parts";
-import { LetMeTalkButton } from "../chat/ReachLines";
+import { AgentNoDm, LetMeTalkButton } from "../chat/ReachLines";
 import { LandRow } from "../chats/HomeSection";
 import { AgentComputerCard } from "../computer/AgentComputerRow";
 import { KeptRunningList } from "../computer/KeptRunning";
@@ -171,6 +176,7 @@ import { useMemoryOriginText } from "./useMemoryOriginText";
 import { agoShort, workTitle, workWhere } from "./work";
 
 const MEMORY_LIMIT = { max: FIELD_LIMITS.memory };
+const NOTEBOOK_LIMIT = { max: FIELD_LIMITS.notebook };
 
 /** Built-in areas in "Can use": their tile. */
 const AREA_ICON: Record<string, IconName> = {
@@ -522,7 +528,6 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
 
   // What it is on now, each thing said once: the request waiting on you as its card (it leaves "What it did for
   // you"), its status card only where no job row or request says it, then the jobs themselves.
-  const left = waitingNow ? timeLeft(t, waitingNow.expiresAt, new Date(now)) : null;
   const review = () => {
     if (waitingNow) router.push(`/approval/${waitingNow.id}`);
   };
@@ -550,7 +555,7 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
             // Its name is right above the card: the kind line says what it asks, not who.
             kind={{ icon: "shield", label: t("mobile.intentAgents.asksApproval") }}
             title={approvalTitle(t, waitingNow)}
-            expires={left ? { createdAt: waitingNow.createdAt, expiresAt: waitingNow.expiresAt } : null}
+            // No deadline counts down on an approval (ADR 0273).
             action={{ label: t("mobile.chats.wait.review"), onPress: review }}
             onPress={review}
             accessibilityLabel={[t("ask.kind.approval"), approvalTitle(t, waitingNow)].join(", ")}
@@ -878,6 +883,7 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
   );
   const memoryView = (
     <TabPage loading={knows.isLoading} bones={2}>
+      <Notebook agentId={id} name={name} />
       {knows.data ? memoryKnows : knows.isError ? memoryFailed : null}
       {/* What people told it to always do, under what it learned, as the web's Memória. */}
       <GivenRules agentId={id} name={name} rightHand={rightHand} />
@@ -905,7 +911,9 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
     Boolean(dms.data?.some((d) => d.with.type === "agent" && d.with.id === id));
   // The message field at the foot (the web card's), where the conversation opens; asking for access stays a button.
   const talksHere = details || !ownerId;
-  const docked = talksHere && talkable;
+  // My roles don't write to agents in DMs (ADR 0085 addendum of 2026-12-02): the way to its channel instead of the field.
+  const noDm = Boolean(agent) && canTalk(agent) && !writesDm(org, agent);
+  const docked = talksHere && talkable && !noDm;
 
   return (
     <View style={[styles.screen, { backgroundColor: c.grouped }]}>
@@ -968,6 +976,7 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
             </Text>
           ) : null}
           {agent ? <LetMeTalkButton agent={agent} /> : null}
+          {agent && noDm ? <AgentNoDm agent={agent} /> : null}
         </View>
 
         {rightHand && agent ? (
@@ -979,6 +988,15 @@ function Profile({ id, view }: { id: string; view?: ProfileView | undefined }) {
             <RightHandMine agent={agent} />
             <GroupedHeader>{t("rightHand.profile.how")}</GroupedHeader>
             <GroupedList>
+              {/* Its instructions, as any agent's: on "Editar", for whoever may change them. */}
+              {decides || editsAgent(agent) ? (
+                <GroupedRow
+                  icon="doc"
+                  label={t("agentPage.overview.does", agentGrammar(name))}
+                  chevron
+                  onPress={() => openAgentEdit(id)}
+                />
+              ) : null}
               <GroupedRow icon="shield" label={t("rightHand.profile.permissions")} labelLines={2} />
               <GroupedRow icon="lock" label={t("rightHand.profile.private")} labelLines={2} />
               <GroupedRow icon="hash" label={t("rightHand.profile.channels")} labelLines={2} />
@@ -1352,6 +1370,115 @@ function GivenRules({ agentId, name, rightHand }: { agentId: string; name: strin
           );
         })}
       </GroupedList>
+    </>
+  );
+}
+
+/**
+ * Caderno (ADR 0167, addendum of 2026-12-02), as the web's Memória: the page every conversation of the agent reads, for
+ * who edits it, and what it noted in the viewer's own DM. A tap edits a page in a sheet. Nothing to show: nothing.
+ */
+function Notebook({ agentId, name }: { agentId: string; name: string }) {
+  const { t } = useTranslation();
+  const orgId = useOrgId();
+  const sheet = useSheet();
+  const when = useWhen();
+  const notebook = useNotebook(orgId, agentId);
+  const g = agentGrammar(name);
+  const title = t("agentPage.memory.notebook.title");
+  if (notebook.isError && !notebook.data)
+    return (
+      <>
+        <GroupedHeader>{title}</GroupedHeader>
+        <LoadFailed onRetry={() => void notebook.refetch()} />
+      </>
+    );
+  const pages = notebookPages(notebook.data);
+  if (pages.length === 0) return null;
+  const byLine = (page: NotebookPage) => {
+    const date = page.updatedAt ? when.short(page.updatedAt) : "";
+    if (!page.by) return "";
+    return page.by.kind === "person"
+      ? t("agentPage.memory.notebook.byPerson", { name: page.by.name, date })
+      : t("agentPage.memory.notebook.byAgent", { ...g, date });
+  };
+  return (
+    <>
+      <GroupedHeader hint={{ name: t("common.about", { label: title }), text: t("agentPage.memory.notebook.hint", g) }}>
+        {title}
+      </GroupedHeader>
+      <GroupedList>
+        {pages.map(({ which, page }) => (
+          <GroupedRow
+            key={which}
+            icon="note"
+            media
+            label={page.content || t("agentPage.memory.notebook.empty")}
+            labelLines={4}
+            faint={!page.content}
+            sub={[which === "mine" ? t("agentPage.memory.notebook.fromYourDm") : "", byLine(page)]
+              .filter(Boolean)
+              .join(" · ")}
+            subLines={2}
+            belowText={page.fromOutside ? t("agentPage.memory.notebook.fromOutside") : undefined}
+            onPress={() =>
+              sheet.open(
+                <NotebookEdit agentId={agentId} which={which} page={page} title={title} onDone={() => sheet.close()} />,
+              )
+            }
+          />
+        ))}
+      </GroupedList>
+    </>
+  );
+}
+
+/** A notebook page's text in a sheet: Salvar keeps it as a new version (the agent reads it next run). */
+function NotebookEdit({
+  agentId,
+  which,
+  page,
+  title,
+  onDone,
+}: {
+  agentId: string;
+  which: "shared" | "mine";
+  page: NotebookPage;
+  title: string;
+  onDone: () => void;
+}) {
+  const { t } = useTranslation();
+  const orgId = useOrgId();
+  const toast = useToast();
+  const failed = useErrorToast();
+  const save = useSaveNotebook(orgId, agentId);
+  const [text, setText] = useState(page.content);
+  const changed = text.trim() !== page.content.trim() && !overLimit(text, NOTEBOOK_LIMIT);
+  return (
+    <>
+      <SheetTitle title={title} />
+      <Locked when={save.isPending}>
+        <TextArea value={text} onChangeText={setText} autoFocus limit={NOTEBOOK_LIMIT} />
+      </Locked>
+      <Button
+        variant="primary"
+        wide
+        icon="check"
+        label={t("agentPage.memory.save")}
+        disabled={!changed || save.isPending}
+        onPress={() =>
+          save.mutate(
+            { page: which, content: text },
+            {
+              onSuccess: () => {
+                toast({ title: t("agentPage.memory.notebook.saved"), agentId });
+                onDone();
+              },
+              onError: failed,
+            },
+          )
+        }
+      />
     </>
   );
 }

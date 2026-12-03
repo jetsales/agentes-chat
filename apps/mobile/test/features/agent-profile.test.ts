@@ -523,6 +523,12 @@ describe("Perfil: agora, cada coisa uma vez", () => {
     expect(screen).toContain(
       "      {knows.data ? memoryKnows : knows.isError ? memoryFailed : null}\n      {/* What people told it to always do, under what it learned, as the web's Memória. */}\n      <GivenRules agentId={id} name={name} rightHand={rightHand} />",
     );
+    // Caderno first in Memória, as the web's: the shared page and the viewer's own, each edited in a sheet.
+    expect(screen).toContain(
+      "      <Notebook agentId={id} name={name} />\n      {knows.data ? memoryKnows : knows.isError ? memoryFailed : null}",
+    );
+    expect(screen).toContain("const pages = notebookPages(notebook.data);");
+    expect(screen).toContain("save.mutate(\n            { page: which, content: text },");
     // Its owner or who manages it (the server's `canManage`): the "Edit agents" key alone doesn't reach every agent.
     expect(screen).toContain("const decides = mine || managesAgent(agent);");
     expect(screen).toContain("<MergeReposSection agentId={id} mayEdit={decides} />");
@@ -552,7 +558,10 @@ describe("an agent that doesn't answer me", () => {
     expect(screen).toMatch(
       /const talkable =\s*canTalk\(agent\) \|\|\s*managesAgent\(agent\) \|\|\s*Boolean\(dms\.data\?\.some\(\(d\) => d\.with\.type === "agent" && d\.with\.id === id\)\);/,
     );
-    expect(screen).toContain("const docked = talksHere && talkable;");
+    // A role that doesn't write to agents in DMs gets the way to its channel instead of the field (ADR 0085 addendum
+    // of 2026-12-02).
+    expect(screen).toContain("const noDm = Boolean(agent) && canTalk(agent) && !writesDm(org, agent);");
+    expect(screen).toContain("const docked = talksHere && talkable && !noDm;");
     // The Agents list still names it for who manages it (the server's `canManage`), its lock saying whom it answers, and
     // for who edits it; "Edit agents" alone doesn't reach someone's private agent (ADR 0085 addendum of 2026-11-17).
     expect(listsAgent(admin, { ...kept, canManage: true })).toBe(true);

@@ -118,6 +118,11 @@ export interface ComposerProps {
    * changed) it goes in before whatever is being typed, so neither text is lost.
    */
   prefill?: { text: string; at: number; join?: boolean } | null;
+  /**
+   * An edit at the caret from outside the field ("Citar" puts a quote there): `apply` gets the words and the caret and
+   * returns the new words and caret (null: nothing changes), once per request (`at`), and the field is focused.
+   */
+  insert?: { at: number; apply: (text: string, caret: number) => { text: string; caret: number } | null } | null;
   /** A change here brings the keyboard up ("Responder" on a message). */
   focusAt?: number;
   /** Right above the field ("Respondendo a Ana"). */
@@ -136,6 +141,8 @@ export interface ComposerProps {
   onLongAsFile?: (text: string) => void;
   /** Each change that leaves text in the field ("está digitando…" for the others; the screen throttles it). */
   onType?: (text: string) => void;
+  /** The words on opening (a draft put back) and every change of them after (what the draft names, over the field). */
+  onText?: (text: string) => void;
   /** The field took the focus. */
   onFocusField?: () => void;
   /**
@@ -317,12 +324,14 @@ export function Composer({
   mentionAt,
   insertMention,
   prefill,
+  insert,
   focusAt,
   banner,
   attachments,
   sendEmpty = false,
   onLongAsFile,
   onType,
+  onText,
   onFocusField,
   draftKey,
   media,
@@ -345,11 +354,14 @@ export function Composer({
     if (text.trim()) DRAFTS.set(draftKey, text);
     else DRAFTS.delete(draftKey);
   }, [text]);
+  // A draft put back on opening counts too, and so does the screen's own reading changing (agents loaded later).
+  useEffect(() => onText?.(text), [text, onText]);
   // The words as the keys left them, and where the caret and the selection are: read by what the next key, a pick or
   // a format does, never drawn themselves. The field's own events keep them current, in whichever order they come.
   const textRef = useRef(text);
   textRef.current = text;
-  const caret = useRef(0);
+  // A draft put back: the caret at its end, until the field says where it is.
+  const caret = useRef(text.length);
   const range = useRef({ start: 0, end: 0 });
   // What is drawn from them, set only when it changes: the "@"/"#" being typed, and whether words are selected.
   const [token, setToken] = useState<ComposerToken | null>(null);
@@ -380,6 +392,14 @@ export function Composer({
     put(next);
     input.current?.focus();
   }, [prefillAt]);
+  const insertAt = insert?.at;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once per request (its time), whatever the text
+  useEffect(() => {
+    const next = insert?.apply(textRef.current, caret.current);
+    if (!next) return;
+    put(next.text, next.caret);
+    input.current?.focus();
+  }, [insertAt]);
   useEffect(() => {
     if (focusAt) input.current?.focus();
   }, [focusAt]);
